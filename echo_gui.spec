@@ -54,7 +54,7 @@ def _installed(module: str) -> bool:
 
 hiddenimports = []
 excludes = [
-    "tkinter",
+    "tkinter", "torch", "torchaudio", "torchvision",
     "piper", "google.cloud.texttospeech",
     "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
     "PySide6.QtQml", "PySide6.QtQuick", "PySide6.Qt3DCore",
@@ -78,6 +78,27 @@ for _probe, _imports in _OPTIONAL_ENGINES.items():
         excludes.append(_probe)
         print(f"[echo_gui.spec] not installed, excluding: {_probe}")
 
+# mlx-audio finds architectures by name. The model weights stay in the
+# user's Hugging Face cache, but the runtime and language data travel with Echo.
+if IS_MAC and _installed("mlx_audio"):
+    from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, copy_metadata
+
+    hiddenimports += ["mlx_audio.tts.models.kokoro", "mlx_audio.tts.models.qwen3_tts"]
+    # Both are imported from the native mlx.core extension.
+    hiddenimports += ["mlx._reprlib_fix", "mlx.__array_api_info"]
+    datas += collect_data_files("mlx", includes=["lib/*.metallib"])
+    binaries += collect_dynamic_libs("mlx")
+    datas += copy_metadata("mlx-audio")
+    if _installed("misaki") and _installed("spacy"):
+        if not _installed("en_core_web_sm"):
+            raise SystemExit("Install the English model before freezing: python -m spacy download en_core_web_sm")
+        hiddenimports += ["en_core_web_sm", "misaki.en", "misaki.espeak", "spacy.lang.en"]
+        for package in ("en_core_web_sm", "misaki", "espeakng_loader", "phonemizer", "language_tags"):
+            datas += collect_data_files(package)
+        binaries += collect_dynamic_libs("espeakng_loader")
+        for dist in ("en_core_web_sm", "spacy", "spacy-legacy", "spacy-loggers", "phonemizer-fork"):
+            datas += copy_metadata(dist)
+
 # --- icon (optional; add art under packaging/icons/ later) ---
 _ico = HERE / "packaging" / "icons" / ("echo.ico" if IS_WIN else "echo.icns")
 icon = str(_ico) if _ico.exists() else None
@@ -93,6 +114,8 @@ a = Analysis(
     runtime_hooks=[],
     excludes=excludes,
     noarchive=False,
+    # mlx_audio.registry enumerates model directories and parses tts/utils.py.
+    module_collection_mode={"mlx_audio": "pyz+py"},
 )
 pyz = PYZ(a.pure)
 

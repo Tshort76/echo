@@ -457,13 +457,14 @@ Python install** for end users — `Echo.app` on macOS, an `Echo/` folder with
 ### Steps
 ```bash
 # 1. Create and activate a build venv
-python -m venv .venv-build
+python3.13 -m venv .venv-build
 source .venv-build/bin/activate          # Windows: .venv-build\Scripts\activate
 
 # 2. Install build dependencies, plus any optional engines you want bundled
 pip install -r requirements-build.txt
-pip install -r requirements-api.txt        # optional: cloud voices
-pip install -r requirements-local-llm.txt  # optional: mlx voices (macOS)
+pip install -r requirements-api.txt        # optional: Gemini research and normalization
+pip install -r requirements-local-llm.txt  # optional: MLX voices (Apple Silicon)
+python -m spacy download en_core_web_sm     # required when packaging Kokoro
 
 # 3. Vendor a static ffmpeg into vendor/ (bundled into the app)
 python packaging/fetch_ffmpeg.py
@@ -479,6 +480,19 @@ Artifacts land in `dist/`:
 The spec file bundles whichever optional engines are installed in the build venv
 and excludes the rest, so the app ships exactly the engines you asked for. To
 build manually: `pyinstaller echo_gui.spec --noconfirm --clean`.
+
+### Verify packaged Kokoro on macOS
+
+Run the app's conversion worker on a temporary two-chapter document. This
+uses `af_heart`, then decodes the M4B with the bundled ffmpeg and checks for
+audible output. The temporary files are removed when the check exits.
+
+```bash
+QT_QPA_PLATFORM=offscreen dist/Echo.app/Contents/MacOS/Echo --verify-kokoro
+```
+
+The first run may download Kokoro weights. Set `HF_HUB_OFFLINE=1` to test
+against the local model cache without a download.
 
 ### Notes / runtime requirements
 - **ffmpeg** is bundled and required. If `fetch_ffmpeg.py` can't download a

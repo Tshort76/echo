@@ -26,6 +26,10 @@ def main() -> int:
             "    pip install -r requirements-gui.txt\n"
         )
         return 1
+    if sys.argv[1:] == ["--verify-kokoro"]:
+        from gui.verify_kokoro import verify_kokoro
+
+        return verify_kokoro()
     return run_app()
 
 

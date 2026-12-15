@@ -167,17 +167,9 @@ Still the highest-value items here, but a much shorter list than when this was w
       **Cheaper than it looks:** `python3 -m venv` + `pip install -r requirements.txt
       pytest` in a throwaway directory took about a minute, and the lite suite runs in
       16 s. The manual version is two commands — worth wrapping rather than repeating.
-- [ ] **Verify `mlx-audio` inside the frozen app.** (M) Half done: the 2 Aug 2026
-      rebuild *bundles* the mlx stack (the spec probes installed packages, and
-      `.venv-build` now has it) and the app boots — but nobody has synthesized with
-      the mlx engine *from the frozen app*. The original risk stands: mlx,
-      transformers and spaCy bring data files, and `espeakng-loader`'s dylib plus
-      spaCy's `en_core_web_sm` model are things PyInstaller will not find by static
-      analysis. Expected failure mode is graceful (`check_available()` exercises the
-      whole phonemizer chain, so the engine should grey out with a reason rather
-      than die mid-book) — but "should" is the word doing the work. Launch the app,
-      read the mlx engine's tooltip, and run a short book on it. Expect to add
-      `datas` entries to `echo_gui.spec`.
+- [x] **Verify Kokoro inside the frozen macOS app.** The standalone app's
+      `--verify-kokoro` check ran offline with cached weights, synthesized two
+      chapters with `af_heart` and decoded 7.94 seconds with bundled ffmpeg.
 - [x] **Round-trip narration integrity.** `test/test_narration_roundtrip.py` checks six
       markers in order across two chapters, including a cache-only rebuild. Run
       `ECHO_ASR_PYTHON=/path/to/whisper-env/bin/python pytest -m integration` with

@@ -5,8 +5,7 @@ asyncio loop), so it must run off the Qt main thread to keep the UI responsive.
 Each worker is a ``QThread`` that:
 
 * installs a temporary logging handler to forward backend log lines to the UI,
-* parses the backend's ``"Progress Report: NN%"`` log messages into a progress
-  signal (no backend changes required), and
+* forwards structured progress events independently of log verbosity, and
 * reports success/failure via Qt signals, which are delivered safely to the main
   thread.
 """
@@ -14,15 +13,13 @@ Each worker is a ``QThread`` that:
 from __future__ import annotations
 
 import logging
-import re
 import traceback
 from pathlib import Path
+from threading import Event
 
 from PySide6.QtCore import QThread, Signal
 
 import echo_app.core as core
-
-_PROGRESS_RE = re.compile(r"Progress Report:\s*(\d+)\s*%")
 
 # Loggers whose output we surface in the UI while a job runs.
 _CAPTURED_LOGGERS = ("echo", "echo_app", "__main__")
@@ -35,19 +32,14 @@ class _SignalLogHandler(logging.Handler):
     thread automatically by Qt, so this is safe.
     """
 
-    def __init__(self, on_message, on_progress, level=logging.INFO):
+    def __init__(self, on_message, level=logging.INFO):
         super().__init__(level=level)
         self._on_message = on_message
-        self._on_progress = on_progress
         self.setFormatter(logging.Formatter("%(message)s"))
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            msg = self.format(record)
-            match = _PROGRESS_RE.search(msg)
-            if match:
-                self._on_progress(int(match.group(1)))
-            self._on_message(msg)
+            self._on_message(self.format(record))
         except Exception:  # never let logging break the job
             pass
 
@@ -55,10 +47,11 @@ class _SignalLogHandler(logging.Handler):
 class _BaseWorker(QThread):
     """Shared plumbing: log capture + uniform result signals."""
 
-    progress = Signal(int)  # 0-100
+    progress = Signal(object)  # SpeechProgress
     message = Signal(str)  # a line of backend log output
     succeeded = Signal(str)  # path to the produced file
     failed = Signal(str)  # human-readable error text
+    cancelled = Signal()
 
     # Verbosity of the captured backend logs; subclasses may override per-run.
     _level = logging.INFO
@@ -66,7 +59,9 @@ class _BaseWorker(QThread):
     def _run_captured(self, work) -> None:
         """Run ``work()`` with backend logging piped into ``self`` signals."""
         level = self._level
-        handler = _SignalLogHandler(self.message.emit, self.progress.emit, level)
+        from echo import SynthesisCancelled
+
+        handler = _SignalLogHandler(self.message.emit, level)
         touched = []
         for name in _CAPTURED_LOGGERS:
             lg = logging.getLogger(name)
@@ -78,6 +73,8 @@ class _BaseWorker(QThread):
         try:
             result = work()
             self.succeeded.emit(str(result))
+        except SynthesisCancelled:
+            self.cancelled.emit()
         except Exception as exc:
             self.message.emit(traceback.format_exc())
             self.failed.emit(str(exc) or exc.__class__.__name__)
@@ -89,6 +86,9 @@ class _BaseWorker(QThread):
 
 class ConversionWorker(_BaseWorker):
     """Runs the full document-to-audiobook pipeline for the Convert view."""
+
+    warnings = Signal(list)
+    rendered = Signal(object)
 
     def __init__(
         self,
@@ -105,10 +105,18 @@ class ConversionWorker(_BaseWorker):
         write_transcript: bool = False,
         resume: bool = True,
         log_level: int = logging.INFO,
+        prepared=None,
+        preset: str = "natural",
+        lexicon: dict | None = None,
+        cache_dir: str | None = None,
         parent=None,
     ):
         super().__init__(parent)
         self._level = log_level
+        from echo import SpeechControl
+
+        self.control = SpeechControl()
+        self._warning_answer = Event()
         self._args = dict(
             file_path=file_path,
             output_path=output_path,
@@ -122,10 +130,60 @@ class ConversionWorker(_BaseWorker):
             write_transcript=write_transcript,
             resume=resume,
             parser_configs=parser_configs,
+            preset=preset,
+            lexicon=lexicon,
+            cache_dir=cache_dir,
+            prepared=prepared,
+            control=self.control,
+            on_event=self.progress.emit,
         )
 
     def run(self) -> None:
-        self._run_captured(lambda: core.file_to_audio(**self._args))
+        self._run_captured(self._convert)
+
+    def _convert(self) -> Path:
+        from echo import SynthesisCancelled
+
+        args = self._args
+        args["voice"] = core.validate_voice(args["engine"], args["voice"])
+        if args["prepared"] is None:
+            prepared = core.prepare_document(**{
+                key: args[key] for key in ("file_path", "engine", "normalizer", "parser_configs", "preset", "lexicon")
+            })
+            if prepared.warnings and not self.control.cancelled:
+                self.warnings.emit(prepared.warnings)
+                self._warning_answer.wait()
+            args["prepared"] = prepared
+        if self.control.cancelled:
+            raise SynthesisCancelled("Conversion cancelled")
+        result = core.render_audiobook(**{
+            key: value for key, value in args.items()
+            if key not in ("file_path", "normalizer", "parser_configs", "preset", "lexicon")
+        })
+        self.rendered.emit(result)
+        return result.path
+
+    def answer_warnings(self, proceed: bool) -> None:
+        if not proceed:
+            self.control.cancel()
+        self._warning_answer.set()
+
+    def cancel(self) -> None:
+        self.answer_warnings(False)
+
+
+class PreparationWorker(QThread):
+    def __init__(self, **params):
+        super().__init__()
+        self._params = params
+        self.result = None
+        self.error = ""
+
+    def run(self) -> None:
+        try:
+            self.result = core.prepare_document(**self._params)
+        except Exception as exc:
+            self.error = str(exc) or exc.__class__.__name__
 
 
 class GutenbergSearchWorker(QThread):
@@ -168,7 +226,7 @@ class GutenbergDownloadWorker(QThread):
         self._prefer = prefer
 
     def run(self) -> None:
-        handler = _SignalLogHandler(self.message.emit, lambda _pct: None, logging.INFO)
+        handler = _SignalLogHandler(self.message.emit)
         logger = logging.getLogger("echo_app.gutenberg")
         prior = logger.level
         logger.setLevel(logging.INFO)
@@ -243,17 +301,18 @@ class PreviewWorker(_BaseWorker):
     temp-file naming.
     """
 
-    def __init__(self, voice: str, speed: float, engine: str = None, parent=None):
+    def __init__(self, voice: str, speed: float, engine: str = None, text: str | None = None, parent=None):
         super().__init__(parent)
         self._voice = voice
         self._speed = speed
         self._engine = engine
+        self._text = text
 
     def run(self) -> None:
         self._run_captured(self._make_and_open)
 
     def _make_and_open(self) -> str:
-        return str(core.preview_voice(self._voice, self._speed, engine=self._engine))
+        return str(core.preview_voice(self._voice, self._speed, engine=self._engine, text=self._text))
 
 
 def open_in_default_app(path: Path) -> None:

@@ -79,6 +79,20 @@ def select_file(tab, path) -> None:
     tab._set_source(SourceSelection.from_file(path))
 
 
+def test_pronunciations_follow_only_the_selected_book(window, book, tmp_path, monkeypatch):
+    tab = window.convert_tab
+    tab._cache_dir = tmp_path / "cache"
+    select_file(tab, book)
+    monkeypatch.setattr("gui.app.edit_pronunciations", lambda *_: {"SQL": "sequel"})
+    tab._edit_book_lexicon()
+    other = tmp_path / "other.txt"
+    other.write_text("Other book")
+    select_file(tab, other)
+    assert not tab._lexicon
+    select_file(tab, book)
+    assert tab._lexicon == {"SQL": "sequel"}
+
+
 class TestLayout:
     def test_the_window_is_a_single_convert_view(self, window):
         assert window.findChild(QTabWidget) is None
@@ -89,6 +103,92 @@ class TestLayout:
     def test_the_input_field_is_read_only(self, window):
         """It describes the source rather than being typed into."""
         assert window.convert_tab.input_edit.isReadOnly()
+
+    def test_create_is_fully_visible_with_activity_collapsed(self, window):
+        window.show()
+        QApplication.processEvents()
+        button = window.convert_tab.convert_btn
+        assert button.isVisible() and button.visibleRegion().boundingRect() == button.rect()
+        assert not window.log_view.isVisible()
+
+    def test_drop_selects_a_supported_local_document(self, window, book):
+        from PySide6.QtCore import QMimeData, QPointF, QUrl
+        from PySide6.QtGui import QDropEvent
+
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(book))])
+        event = QDropEvent(QPointF(), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        window.convert_tab.dropEvent(event)
+        assert event.isAccepted()
+        assert window.convert_tab.source_name() == book.stem
+
+
+def test_review_edits_and_excludes_chapters(app, book):
+    from echo_app.narration import PreparedChapter, PreparedDocument
+    from gui.narration import NarrationReview
+
+    prepared = PreparedDocument(str(book), [PreparedChapter("One", "Unedited"), PreparedChapter("Two", "Skip")])
+    review = NarrationReview(prepared, 1.0, lambda _: None)
+    review.editor.setPlainText("Edited narration")
+    review.chapter.setCurrentIndex(1)
+    review.include.setChecked(False)
+    review._apply()
+    review.deleteLater()
+    assert [chapter.text for chapter in review.prepared.chapters] == ["Edited narration"]
+
+
+def test_conversion_asks_before_replacing_edited_narration(window, book, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from echo_app.narration import PreparedChapter, PreparedDocument
+
+    tab = window.convert_tab
+    select_engine(tab, "edge")
+    select_file(tab, book)
+    original_options = tab.preparation_params()
+    prepared = PreparedDocument(str(book), [PreparedChapter("One", "Edited prose")])
+    tab.remember_review(prepared, original_options)
+    tab.settings.force_ocr.setChecked(True)
+    notices = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: notices.append(args) or QMessageBox.No)
+    window._on_convert()
+    assert notices and not window.queue.pending
+    tab.settings.force_ocr.setChecked(False)
+    assert tab.gather()["prepared"].chapters[0].text == "Edited prose"
+
+
+def test_queue_restores_active_job_and_reviewed_text(app, book, tmp_path):
+    from echo_app.narration import PreparedChapter, PreparedDocument
+
+    prepared = PreparedDocument(str(book), [PreparedChapter("One", "Edited narration")])
+    queue = ConversionQueue()
+    queue.add(ConversionJob("First", {"prepared": prepared}))
+    queue.pop_next()
+    queue.add(ConversionJob("Second"))
+    database = tmp_path / "queue.json"
+    queue.save(database)
+    restored = ConversionQueue()
+    restored.restore(database)
+    assert restored.current is None
+    assert [job.name for job in restored.pending] == ["First", "Second"]
+    assert restored.pending[0].params["prepared"].chapters[0].text == "Edited narration"
+    assert database.stat().st_mode & 0o777 == 0o600
+
+
+def test_conversion_waits_for_extraction_warning_confirmation(app, book, monkeypatch):
+    from echo_app.narration import PreparedChapter, PreparedDocument
+
+    prepared = PreparedDocument(str(book), [PreparedChapter("One", "Prose")], warnings=["Missing pages"])
+    monkeypatch.setattr(core, "validate_voice", lambda *_: "af_heart")
+    monkeypatch.setattr(core, "prepare_document", lambda **_: prepared)
+    monkeypatch.setattr(core, "render_audiobook", lambda **_: pytest.fail("Render should wait for permission"))
+    worker = ConversionWorker(str(book), str(book.with_suffix(".m4b")), "af_heart", 1.0, {}, False, {})
+    cancelled = []
+    worker.warnings.connect(lambda warnings: worker.answer_warnings(False))
+    worker.cancelled.connect(lambda: cancelled.append(True))
+    worker.run()
+    worker.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert cancelled == [True]
 
 
 class TestSourceSplitButton:
@@ -695,10 +795,14 @@ class TestQueueFlow:
                 self.params = params
                 self.started = False
                 self.message = self.progress = self.succeeded = self.failed = self.finished = _NullSignal()
+                self.cancelled = self.warnings = self.rendered = _NullSignal()
                 created.append(self)
 
             def start(self):
                 self.started = True
+
+            def isRunning(self):
+                return False
 
         monkeypatch.setattr(app_module, "ConversionWorker", FakeWorker)
         return created
@@ -735,6 +839,14 @@ class TestQueueFlow:
         self.convert(window, book, "one.m4b")
         assert len(workers) == 1 and len(window.queue) == 0
         assert told, "the second click should explain why nothing was queued"
+
+    def test_duplicate_output_check_uses_the_selected_format(self, window, book, workers, monkeypatch):
+        told = []
+        monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda *args: told.append(args))
+        self.convert(window, book, "one.m4b")
+        self.convert(window, book, "one.mp3")
+        assert len(workers) == 1 and not window.queue.pending
+        assert told
 
     def test_the_next_job_starts_when_one_finishes(self, window, book, workers):
         self.convert(window, book, "one.m4b")

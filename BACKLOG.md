@@ -178,29 +178,11 @@ Still the highest-value items here, but a much shorter list than when this was w
       than die mid-book) — but "should" is the word doing the work. Launch the app,
       read the mlx engine's tooltip, and run a short book on it. Expect to add
       `datas` entries to `echo_gui.spec`.
-- [ ] **A round-trip integrity test: text → speech → text.** (M) The one thing no
-      current test does is check that the audio actually *contains the words*.
-      Everything else verifies plumbing — chunk counts, durations, chapter marks —
-      so a chunk dropped or assembled out of order would still pass.
-
-      Design matters here, or it will be flaky. Do **not** compute word error rate
-      against arbitrary prose: ASR disagrees about numbers, punctuation, homophones
-      and proper nouns, so any threshold is a guess that rots. Instead seed the
-      passage with distinctive *ordinal* markers — NATO words work well — and assert
-      that all of them appear **and in the right order**. That is a decidable check,
-      and it is exactly sensitive to the failures that matter (a lost chunk, a
-      misordered concat, normalization eating text).
-
-      Prototyped this far: a 6-marker script at `chunk_size=120` produces 12 chunks
-      and a correct MP3, so the synthesis half is proven. The ASR half needs a
-      Whisper model that ships a HuggingFace processor — `mlx-community/whisper-tiny`
-      and `whisper-base-mlx-q4` do **not** (`processor=False`, and `generate()` then
-      raises). `mlx-community/whisper-large-v3-turbo-asr-fp16` is mlx-audio's own
-      default and probably does, but it is ~1.6 GB to fetch.
-
-      Keep it out of the default suite — mark it `integration` and let `pytest -m
-      integration` opt in. It needs a model download, a network round trip for
-      `edge`, and tens of seconds.
+- [x] **Round-trip narration integrity.** `test/test_narration_roundtrip.py` checks six
+      markers in order across two chapters, including a cache-only rebuild. Run
+      `ECHO_ASR_PYTHON=/path/to/whisper-env/bin/python pytest -m integration` with
+      Kokoro in the test environment and mlx-whisper in the ASR environment.
+      `ECHO_ASR_MODEL` optionally selects a local checkpoint. Passed with Whisper Tiny.
 
 ## 2. Issues found
 
@@ -262,64 +244,25 @@ Two open risks from the same work:
 
 From the review's phase 5, plus one thing the review asked for that shipped without it.
 
-- [ ] **Diff preview before LLM normalization is applied.** (M)
-      The review said ship the preview *before* the feature; the feature shipped
-      first. The guardrails are real (length drift, preamble, refusal, exceptions)
-      but there is currently no way to *see* what a model changed in your book.
-- [ ] **No way to audition a voice from the CLI.** (S) `--list-voices` prints names
-      only; hearing one means calling `core.preview_voice()` in Python. A
-      `--preview VOICE` flag is now a two-line addition, since the GUI and the Python
-      API already share that one function.
+- [x] **Normalization diff.** Review narration shows changes before synthesis.
+- [x] **CLI audition.** `--preview -v af_heart` accepts an optional document.
 - [ ] **Per-chapter or per-speaker voices.** (M) `Utterance.voice` already exists and
       the orchestrator already honours it — nothing sets it yet. Cheapest real
       feature on this list.
-- [ ] **Pronunciation lexicon per book,** carried across runs. (M) Proper nouns and
-      jargon are where narration most often goes wrong.
+- [x] **Pronunciation dictionaries.** The GUI remembers mappings per source path.
+      The CLI accepts JSON and YAML. Both honor a shared global dictionary.
 - [ ] **GUI library view** over past conversions. (M)
 - [ ] **Two-narrator / dialogue output** via VibeVoice or similar. (L)
-- [ ] **Overlap assembly with the next queued book's synthesis.** (S–M) The queue
-      is deliberately serial (parallel books just multiply pressure on the same
-      TTS endpoint — see §6), but while a finished book's M4B re-encodes to AAC
-      the network sits idle. Starting the next job's synthesis during assembly is
-      the only real overlap available, worth maybe 5–10% on a batch. Only bother
-      if queues of long books become routine.
-- [ ] **The queue is lost on quit.** (S) `ConversionQueue` is in-memory, so closing
-      the window discards everything still waiting, silently and without a prompt.
-      Two separate fixes: warn on close while jobs remain (cheap, and the more
-      valuable of the two), and/or persist the queue to `QSettings` and offer to
-      resume it. Per-book chunk resume already means a re-queued book doesn't
-      re-synthesize what it finished, so persistence is a convenience rather than a
-      correctness fix.
-- [ ] **A running conversion cannot be cancelled.** (S–M) The queue dialog removes
-      *waiting* jobs, but the job being converted runs to completion — there is no
-      stop button. `ResearchDialog` already has the pattern to copy (a cancel flag
-      the worker checks). Note that `synthesize_script` gathers all chunks, so
-      cancellation lands cleanly only between chunks; the partial chunk directory
-      would survive for resume, which is the right behaviour anyway.
+- [x] **Overlap assembly with the next synthesis in folder batches.** One speech
+      engine runs at a time. The desktop queue still runs jobs serially.
+- [x] **Recover the desktop queue.** Start queue resumes local saved jobs after relaunch.
+- [x] **Pause and cancel.** Active requests can complete before the next checkpoint.
 
 ## 5. Cleanups and smaller fixes
 
-- [ ] **`pymupdf4llm` mangles scanned PDFs, and its markers reach the narration.**
-      (S–M) The one item here that produces *audibly wrong output*, found while
-      exercising OCR. On `ocr_3_pages.pdf` the layout backend does its own
-      picture-text recovery rather than deferring to OCR, and wraps what it recovers
-      in sentinel markers:
-
-          <!, Start of picture text, > II<!, End of picture text, >
-
-      Under 1.28 the text was also doubled (14,714 chars, against OCR's ~7,300) with
-      words glued together, and 32 markers reached the Script. **2.0 (30 Oct 2026)
-      fixed the text, but 2 markers still survive into the Script**, so they would
-      be read aloud.
-      The lite path's OCR handles the same file cleanly ("II Groups and Statistical
-      Mechanics At about the beginning of the present century, two scientists…").
-      Two things to fix: strip the `<!, … picture text, >` sentinels in
-      `extractors/markdown.py`, and decide whether a page whose layout text arrives
-      wrapped in them should fall through to OCR automatically. `--force-ocr` is the
-      workaround today.
-
-      Worth noting for §2's sake: this inverts the assumption that the 180 MB backend
-      is strictly better. On scanned pages it is strictly *worse*.
+- [x] **Scanned PDF picture text.** Strip both HTML comments and comma-form markers,
+      prefer OCR on scans and warn on fallback. Checked `ocr_3_pages.pdf` with no
+      markers remaining in the narration.
 - [ ] **Turn the README's examples into doctests.** (S) Two of them silently rotted
       *within a single session* — a README example is a test that nothing runs. The
       prose rots the same way: the README still described a **Gutenberg…** button
@@ -338,10 +281,8 @@ From the review's phase 5, plus one thing the review asked for that shipped with
       file re-usable at any playback speed — players can speed a 1.0× file up, but
       a 1.25× file is 1.25× forever. Override per-run with `-s` or per-machine in
       `.env`.
-- [ ] **`--transcript` is a no-op on three of four engines.** (S) Only `edge` reports
-      word timings. The GUI checkbox now says so in its tooltip and the backend logs
-      it, but the CLI still accepts the flag silently. Consider warning up front when
-      the chosen engine cannot honour it.
+- [x] **Accurate transcript reporting.** Only write complete transcripts and
+      report actual output files. Engines without timings produce a warning.
 - [ ] **Nothing prunes stale `*_chunks/` directories.** (S) Failed runs leave them
       deliberately, so a re-run can resume. Add a `--clean` or a sweep on success.
 - [ ] **Gutendex is an unmitigated third-party dependency.** (S–M) If it goes away,
@@ -351,12 +292,7 @@ From the review's phase 5, plus one thing the review asked for that shipped with
 - [ ] **Decide what to do with the Windows branches.** (S) `echo_gui.spec` and
       `mp3_utils.configure_ffmpeg()` still branch for Windows, but Mac-only was the
       decision. Keeping them is defensible; deciding beats drifting.
-- [ ] **A broken `misaki` sits in `.venv`.** (S) Still true, re-checked today: `.venv`
-      is Python 3.14 and `import misaki.en` raises `ModuleNotFoundError: spacy`. It
-      was installed with `--ignore-requires-python` while diagnosing the Kokoro/3.14
-      problem. Harmless — the engine reports itself unavailable with the right
-      message, which is itself worth knowing — but `pip uninstall misaki num2words`
-      gives a clean environment. Kokoro lives in `.venv-build` (3.13).
+- [x] **Local Kokoro setup.** The default environment now uses Python 3.13 and Heart.
 - [ ] **Tune `MIN_CHAPTER_CHARS` and `_STUB_FRACTION` against more books.** (S)
       The stub-folding heuristic is calibrated on two.
 - [ ] **PDF chapter detection is only verified on a 2-page sample.** (S) A real

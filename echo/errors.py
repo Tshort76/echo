@@ -18,5 +18,9 @@ class SynthesisError(EchoError):
     """Utterances could not be synthesized after retries."""
 
 
+class SynthesisCancelled(EchoError):
+    """A caller cancelled conversion at a cooperative checkpoint."""
+
+
 class AssemblyError(EchoError):
     """The synthesized audio could not be joined into the output file."""

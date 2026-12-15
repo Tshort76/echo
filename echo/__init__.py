@@ -24,7 +24,8 @@ import logging
 
 from echo.audio.assemble import ChapterMark
 from echo.audio.engines import SpeechEngine, VoiceInfo, available_engines, engine_names, get_engine
-from echo.errors import AssemblyError, EchoError, EngineUnavailable, SynthesisError
+from echo.errors import AssemblyError, EchoError, EngineUnavailable, SynthesisCancelled, SynthesisError
+from echo.progress import SpeechControl, SpeechProgress
 from echo.script import Script, ScriptChapter, Utterance
 from echo.speech import (
     Chapter,
@@ -47,7 +48,10 @@ __all__ = [
     "Script",
     "ScriptChapter",
     "SpeechEngine",
+    "SpeechControl",
+    "SpeechProgress",
     "SpeechResult",
+    "SynthesisCancelled",
     "SynthesisError",
     "Utterance",
     "VoiceInfo",

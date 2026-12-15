@@ -23,6 +23,18 @@ def test_footnote_refs_are_stripped_without_eating_decimals():
 
 
 class TestNormalizeForSpeech:
+    def test_numeric_ranges_keep_their_meaning(self):
+        assert norm.normalize_for_speech("Read pages 12–15, from 1990 — 2000.") == "Read pages 12 to 15, from 1990 to 2000."
+
+    def test_technical_rules_handle_unambiguous_units_and_symbols(self):
+        assert norm.normalize_for_speech(
+            "§ 2.1 and Fig. 4. Put 12–15 kg in 5 × 7 boxes at $1,250.50 and 3.5%.",
+            technical=True,
+        ) == (
+            "section 2.1 and Figure 4. Put 12 to 15 kilograms in 5 times 7 boxes at "
+            "1,250 dollars and 50 cents and 3.5 percent."
+        )
+
     def test_dash_runs_become_spoken_pauses(self):
         assert norm.normalize_for_speech("late — tortoises keep") == "late, tortoises keep"
         assert norm.normalize_for_speech("late--tortoises") == "late, tortoises"
@@ -78,6 +90,24 @@ class TestPageArtifacts:
 
 
 class TestBuildScript:
+    def test_opt_in_pauses_honor_headings_and_paragraph_boundaries(self):
+        doc = self._doc()
+        script = norm.build_script(doc, preserve_paragraphs=True)
+        assert [(u.text, u.pause_after_ms) for u in script.chapters[1].utterances] == [
+            ("Chapter One.", 800), ("First chapter prose.", 250),
+        ]
+        assert all(u.pause_after_ms == 0 for u in norm.build_script(doc).utterances())
+
+    def test_expansions_are_split_to_fit_engine_limits(self):
+        class Expanding(norm.RulesNormalizer):
+            def normalize(self, text: str) -> str:
+                return text.replace("API", "application programming interface")
+
+        doc = Document(blocks=[Block(BlockKind.PARAGRAPH, "An API was provided.")])
+        script = norm.build_script(doc, chunk_size=25, normalizer=Expanding())
+        assert all(len(u.text) <= 25 for u in script.utterances())
+        assert " ".join(u.text for u in script.utterances()) == "An application programming interface was provided."
+
     @staticmethod
     def _doc() -> Document:
         return Document(
@@ -382,6 +412,32 @@ class TestLLMGuardrails:
         n = self._Fake(good)
         assert n.normalize(self.ORIGINAL) == good
         assert (n.accepted, n.rejected) == (1, 0)
+
+    @pytest.mark.parametrize("replacement", ["14 years", "fourteen years"])
+    def test_an_equally_long_change_to_a_number_is_rejected(self, replacement):
+        n = self._Fake(self.ORIGINAL.replace("12 years", replacement))
+        assert n.normalize(self.ORIGINAL) == self.ORIGINAL
+        assert n.rejected == 1
+
+    def test_numeric_spelling_preserves_decimal_values(self):
+        original = "The dose was 12.5 milligrams on day 10, which was yesterday morning."
+        reply = "The dose was twelve point five milligrams on day ten, which was yesterday morning."
+        assert self._Fake(reply).normalize(original) == reply
+
+    def test_changed_name_is_rejected(self):
+        assert self._Fake(self.ORIGINAL.replace("Shell", "Shore")).normalize(self.ORIGINAL) == self.ORIGINAL
+
+    def test_a_lost_sign_or_negation_is_rejected(self):
+        original = "Dr. Shell did not say the temperature was −12 degrees at the summit."
+        assert self._Fake(original.replace("−12", "12")).normalize(original) == original
+        assert self._Fake(original.replace("did not say", "did say")).normalize(original) == original
+
+    def test_reordering_or_repeating_sentences_is_rejected(self):
+        first = "Dr. Shell compared the findings from the two experiments."
+        second = "Dr. Rivers wrote an account of what she saw the next morning."
+        original = f"{first} {second}"
+        assert self._Fake(f"{second} {first}").normalize(original) == original
+        assert self._Fake(f"{first} {first}").normalize(original) == original
 
     def test_a_summary_is_rejected_for_length_drift(self):
         n = self._Fake("Shell studied tortoises.")

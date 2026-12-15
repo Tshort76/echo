@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import echo.audio.assemble as asm
@@ -29,7 +30,11 @@ import echo_app.constants as ec
 import echo_app.normalize as norm
 from echo.audio.engines import SpeechEngine
 from echo.audio.engines import get_engine as _library_get_engine
-from echo.speech import speak_script
+from echo.speech import SpeechResult, speak_script
+from echo_app.narration import (
+    PRESETS, PreparedChapter, PreparedDocument, apply_lexicon, chapter_numbers, global_lexicon_path,
+    load_lexicon, preset_speed,
+)
 from echo_app.document import Document, Script
 from echo_app.extractors import extract
 
@@ -180,6 +185,139 @@ def build_script(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def validate_voice(engine: str = None, voice: str = None) -> str:
+    resolved = get_engine(engine)
+    resolved.check_available()
+    voice = voice or default_voice(resolved)
+    if check := getattr(resolved, "check_voice", None):
+        check(voice)
+    if resolved.name == "edge" and not re.fullmatch(r"[\w-]+-[\w-]+-\w+Neural", voice):
+        raise ValueError(f"Invalid Edge voice {voice!r}. See --list-voices -e edge.")
+    return voice
+
+
+def prepare_document(
+    file_path, engine=None, normalizer=None, parser_configs=None, preset="natural", lexicon=None, chapters=None,
+) -> PreparedDocument:
+    """Prepare editable narration without loading a speech model or generating audio."""
+    started = time.perf_counter()
+    preset_speed(preset)
+    mapping = load_lexicon(lexicon)
+    source = Path(file_path).expanduser().absolute()
+    limit = min(get_engine(engine).max_chars, ec.CHUNK_SIZE)
+    doc = norm.apply_rules(extract(source, **(parser_configs or {})), technical=preset == "technical")
+    pauses = preset in ("audiobook", "study")
+    script = norm.build_script(doc, chunk_size=limit, preserve_paragraphs=pauses)
+    numbers = chapter_numbers(chapters, len(script.chapters))
+    cleaner = norm.get_normalizer(normalizer)
+    cleaner.check_available()
+    book = PreparedDocument(str(source), [], doc.title, doc.author, list(doc.provenance.get("warnings", [])),
+                            dict(doc.provenance), preset)
+    originals = []
+    for number in numbers:
+        chapter = script.chapters[number - 1]
+        # Restrict remote normalization to selected chapters. Keep the deterministic text for review.
+        parts, headings = [], []
+        for utterance in chapter.utterances:
+            separator = "\n\n" if not pauses or utterance.pause_after_ms else " "
+            originals.append(utterance.text + separator)
+            text = apply_lexicon(cleaner.normalize(utterance.text), mapping)
+            if utterance.pause_after_ms == 800:
+                headings.append(text)
+            parts.append(text + separator)
+        book.chapters.append(PreparedChapter(chapter.title, "".join(parts).strip(), headings))
+    if cleaner.name != "off" or mapping:
+        book.original_text = "".join(originals).strip()
+    if rejected := getattr(cleaner, "rejected", 0):
+        book.warnings.append(f"Kept original text for {rejected} rejected normalization request(s).")
+    book.provenance["chapter_numbers"] = numbers
+    book.preparation_seconds = time.perf_counter() - started
+    return book
+
+
+def check_destination(source: Path, target: Path) -> None:
+    """Protect the input even when an output is an existing hard link or symlink."""
+    if source.resolve() == target.resolve() or (target.exists() and source.exists() and target.samefile(source)):
+        raise ValueError(f"Refusing to overwrite the source document: {target}. Choose another output.")
+
+
+def save_narration(book: PreparedDocument, path: str | Path = None) -> Path:
+    source = Path(book.source_path)
+    target = Path(path).expanduser() if path else source.with_suffix(".narration.txt")
+    check_destination(source, target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        staged = Path(staging) / target.name
+        staged.write_text(book.as_text(), encoding="utf-8")
+        staged.replace(target)
+    return target
+
+
+@dataclass(slots=True)
+class ConversionResult:
+    speech: SpeechResult
+    text_path: Path | None
+    warnings: list[str]
+    stage_seconds: dict[str, float]
+
+    @property
+    def path(self) -> Path:
+        return self.speech.path
+
+
+def render_audiobook(
+    prepared: PreparedDocument, output_path=None, *, mp3_meta=None, voice=None, speed=None, engine=None,
+    fmt=None, write_text_file=False, write_transcript=None, resume=True, cache_dir=None, control=None, on_event=None,
+) -> ConversionResult:
+    """Render the reviewed text exactly once, without repeating extraction or normalization."""
+    source = Path(prepared.source_path)
+    resolved_engine = get_engine(engine)
+    voice = validate_voice(engine, voice)
+    speed = preset_speed(prepared.preset) if speed is None else speed
+    if not 0.5 <= speed <= 3:
+        raise ValueError("Speed must be between 0.5 and 3.")
+    fmt = (fmt or ec.DEFAULT_FORMAT).lower().lstrip(".")
+    if fmt not in asm.FORMATS:
+        raise ValueError(f"Unsupported audio format: {fmt}")
+    base = Path(ec.OUTPUT_FOLDER) / source.name if ec.OUTPUT_FOLDER else source
+    output_path = Path(output_path or base).expanduser().with_suffix(f".{fmt}")
+    check_destination(source, output_path)
+    write_transcript = ec.WRITE_TRANSCRIPT if write_transcript is None else write_transcript
+    if write_transcript:
+        check_destination(source, output_path.with_suffix(".srt"))
+    script = prepared.to_script(min(ec.CHUNK_SIZE, resolved_engine.max_chars))
+    for warning in prepared.warnings:
+        log.warning("%s", warning)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    text_path = save_narration(prepared, output_path.with_suffix(".narration.txt")) if write_text_file else None
+    mp3_meta = dict(mp3_meta or {})
+    result = speak_script(
+        script,
+        output_path,
+        engine=resolved_engine,
+        on_event=on_event,
+        control=control,
+        cache_dir=cache_dir,
+        voice=voice,
+        speed=speed,
+        fmt=fmt,
+        title=mp3_meta.get("title") or script.title,
+        author=mp3_meta.get("author") or script.author,
+        cover=mp3_meta.get("image_path"),
+        bitrate=ec.M4B_BITRATE,
+        # The app resumes interrupted books from a folder beside the output.
+        resume_dir=tts.chunks_dir_for(output_path) if resume else None,
+        transcript=write_transcript,
+        max_retries=ec.MAX_RETRIES,
+        retry_backoff=ec.RETRY_BACKOFF_SECONDS,
+    )
+    warnings = list(prepared.warnings)
+    if write_transcript and result.transcript is None:
+        warnings.append("No complete transcript available for this narration.")
+        log.warning("%s", warnings[-1])
+    return ConversionResult(result, text_path, warnings, {"preparation": prepared.preparation_seconds, **result.stage_seconds})
+
+
 def file_to_audio(
     file_path: str | Path,
     output_path: str | Path = None,
@@ -193,6 +331,14 @@ def file_to_audio(
     write_transcript: bool = None,
     parser_configs: dict = None,
     resume: bool = True,
+    *,
+    prepared: PreparedDocument = None,
+    preset: str = "natural",
+    lexicon=None,
+    chapters=None,
+    cache_dir=None,
+    control=None,
+    on_event=None,
 ) -> Path:
     """Convert a text-bearing file into an audiobook.
 
@@ -214,58 +360,16 @@ def file_to_audio(
     Returns:
         Path to the finished audio file.
     """
-    started = time.perf_counter()
-    file_path = Path(file_path)
-    mp3_meta = dict(mp3_meta or {})
-    fmt = (fmt or ec.DEFAULT_FORMAT).lower().lstrip(".")
-    speed = ec.DEFAULT_SPEED if speed is None else speed
-    write_transcript = ec.WRITE_TRANSCRIPT if write_transcript is None else write_transcript
-
-    resolved_engine = get_engine(engine)
-    resolved_engine.check_available()
-    voice = voice or default_voice(resolved_engine)
-
-    if output_path is None:
-        base = Path(ec.OUTPUT_FOLDER) / file_path.name if ec.OUTPUT_FOLDER else file_path
-        output_path = base.with_suffix(f".{fmt}")
-    else:
-        output_path = Path(output_path).with_suffix(f".{fmt}")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # 1. Extract + rules normalization
-    doc = extract_document(file_path, parser_configs)
-
-    # 2. Script: chapters and engine-sized utterances
-    script = build_script(doc, engine_name=engine, normalizer=normalizer)
-
-    if write_text_file:
-        text_path = output_path.with_suffix(".txt")
-        text_path.write_text(script.as_text(), encoding="utf-8")
-        log.info(f"Wrote narrated text to {text_path}")
-
-    # 3–7. Synthesis, chapter marks, assembly, transcript and tags: the library's job.
-    result = speak_script(
-        script,
-        output_path,
-        engine=resolved_engine,
-        voice=voice,
-        speed=speed,
-        fmt=fmt,
-        title=mp3_meta.get("title") or script.title,
-        author=mp3_meta.get("author") or script.author,
-        cover=mp3_meta.get("image_path"),
-        bitrate=ec.M4B_BITRATE,
-        # The app resumes interrupted books from a folder beside the output.
-        resume_dir=tts.chunks_dir_for(output_path) if resume else None,
-        transcript=write_transcript,
-        max_retries=ec.MAX_RETRIES,
-        retry_backoff=ec.RETRY_BACKOFF_SECONDS,
-    )
-    log.info(
-        f"Done: {result.path} ({len(result.chapters)} chapter(s)) in "
-        f"{(time.perf_counter() - started) / 60:.2f} minutes"
-    )
-    return result.path
+    if prepared is None:
+        voice = validate_voice(engine, voice)
+        prepared = prepare_document(file_path, engine, normalizer, parser_configs, preset, lexicon, chapters)
+    elif Path(file_path).expanduser().resolve() != Path(prepared.source_path).resolve():
+        raise ValueError("Reviewed narration belongs to a different source.")
+    return render_audiobook(
+        prepared, output_path, mp3_meta=mp3_meta, voice=voice, speed=speed, engine=engine, fmt=fmt,
+        write_text_file=write_text_file, write_transcript=write_transcript, resume=resume, cache_dir=cache_dir,
+        control=control, on_event=on_event,
+    ).path
 
 
 def file_to_mp3(

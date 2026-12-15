@@ -2,15 +2,20 @@ import argparse
 import json
 import logging
 import sys
+from contextlib import nullcontext, redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
+
+from echo.text import split_text
 
 import echo_app.constants as ec
 import echo_app.core as core
 import echo_app.gutenberg as gutenberg
 from echo.audio.assemble import FORMATS
-from echo.audio.engines import EngineUnavailable, available_engines, engine_names
+from echo.audio.mp3_utils import configure_ffmpeg
+from echo.audio.engines import available_engines, engine_names
 from echo_app.extractors import SUPPORTED_SUFFIXES
-from echo_app.normalize import NORMALIZER_NAMES, NormalizerUnavailable
+from echo_app.normalize import NORMALIZER_NAMES
 from echo_app.research import AGENTS, ResearchError, research
 
 log = logging.getLogger(__name__)
@@ -21,7 +26,7 @@ def _coerce_playback_speed(arg: str) -> float:
         rate = float(arg)
     except ValueError:
         raise argparse.ArgumentTypeError(f"Invalid value: '{arg}' is not a valid number.")
-    if rate < 0.5 or rate > 3:
+    if not 0.5 <= rate <= 3:
         raise argparse.ArgumentTypeError(f"Invalid value: '{arg}' must be between 0.5 and 3")
     return rate
 
@@ -54,6 +59,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("file_path", nargs="?", help="Path to the source document.")
     parser.add_argument("-o", "--output", dest="output", default=None, help="Path for the audio file.")
 
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--inspect", action="store_true", help="Show chapters, duration estimate and extraction warnings.")
+    modes.add_argument("--preview", action="store_true", help="Audition a voice using the document opening or a sample.")
+    modes.add_argument("--text-only", action="store_true", help="Export narration without synthesizing audio.")
+    modes.add_argument("--doctor", action="store_true", help="Show runtime, ffmpeg, engine and model diagnostics.")
+    parser.add_argument("--chapters", help="One-based chapter numbers or ranges, e.g. 1,3-7.")
+    parser.add_argument("--lexicon", help="Book pronunciation overrides in JSON or YAML.")
+    parser.add_argument("--preset", choices=core.PRESETS, default="natural", help="Narration style.")
+    parser.add_argument("--cache-dir", type=Path, help="Keep reusable speech chunks across successful conversions.")
+    parser.add_argument("--json", action="store_true", help="Emit a JSON result on stdout. Preview writes without opening.")
     gutenberg = parser.add_argument_group("Project Gutenberg")
     gutenberg.add_argument(
         "-g",
@@ -70,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     gutenberg.add_argument(
         "--language", default="en", help="Catalogue language code to search. (Default: en)"
     )
-    gutenberg.add_argument(
+    modes.add_argument(
         "--list-matches",
         action="store_true",
         help="Show what the Gutenberg search finds (with ids) and exit, without converting.",
@@ -121,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--speed",
         dest="speed",
         type=_coerce_playback_speed,
-        default=ec.DEFAULT_SPEED,
+        default=None,
         help=f"Playback speed multiplier. (Default: {ec.DEFAULT_SPEED})",
     )
     parser.add_argument(
@@ -155,132 +170,180 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--save", action="store_true", help="Also write the narrated text to a .txt file.")
     parser.add_argument("--transcript", action="store_true", help="Also write an .srt transcript, if the engine reports timings.")
     parser.add_argument("--no-resume", action="store_true", help="Ignore chunks left by an interrupted run.")
-    parser.add_argument("--list-voices", action="store_true", help="List the chosen engine's voices and exit.")
-    parser.add_argument("--list-engines", action="store_true", help="Show which engines are ready to use and exit.")
+    modes.add_argument("--list-voices", action="store_true", help="List the chosen engine's voices and exit.")
+    modes.add_argument("--list-engines", action="store_true", help="Show which engines are ready to use and exit.")
     parser.add_argument("--debug", action="store_true", help="Verbose logging.")
     return parser
 
 
 def main(argv: list[str] = None) -> int:
     args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
+                        format=ec.LOG_FORMAT, datefmt=ec.LOG_DATE_FORMAT, stream=sys.stderr)
+    args.speed = core.preset_speed(args.preset) if args.speed is None else args.speed
+    try:
+        # Third-party model loaders sometimes print to stdout.
+        with redirect_stdout(sys.stderr) if args.json else nullcontext():
+            result = run(args)
+    except (OSError, ValueError, RuntimeError, NotImplementedError, gutenberg.GutenbergError, ResearchError) as ex:
+        if args.json:
+            print(json.dumps({"error": str(ex)}))
+        else:
+            log.error("%s", ex, exc_info=args.debug)
+        return 1
+    if args.json:
+        print(json.dumps(result, default=str, ensure_ascii=False))
+    return 0
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.INFO,
-        format=ec.LOG_FORMAT,
-        datefmt=ec.LOG_DATE_FORMAT,
-        stream=sys.stdout,
-    )
 
-    if args.list_engines:
-        for engine, ok, reason in available_engines():
-            status = "ready" if ok else f"unavailable — {reason}"
-            print(f"{engine.name:14} {engine.label:38} {status}")
-        return 0
+def _engines():
+    records = []
+    for engine, ok, reason in available_engines():
+        model = getattr(engine, "model_id", None)
+        cached = None
+        if model:
+            try:
+                from huggingface_hub import try_to_load_from_cache
+                cached = Path(model).is_dir() or isinstance(try_to_load_from_cache(model, "config.json"), str)
+            except (ImportError, ValueError, OSError):
+                pass
+        records.append(dict(engine=engine.name, label=engine.label, ready=ok, reason=reason,
+                            mode="online" if engine.name == "edge" else "local", model=model, config_cached=cached))
+    return records
+
+
+def _progress(event):
+    if event.stage == "synthesis" and event.reused:
+        log.info("Reused %s chunks · %.0f%% complete", event.reused,
+                 100 * event.completed_chars / max(1, event.total_chars))
+    elif event.stage == "synthesis" and event.elapsed_seconds and event.completed_chars:
+        eta = f"{event.eta_seconds / 60:.1f} min left" if event.eta_seconds is not None else "estimating"
+        log.info("Chapter %s/%s · %.0f%% · %.1f× · %s", event.chapter_index, event.chapter_count,
+                 100 * event.completed_chars / max(1, event.total_chars),
+                 event.audio_ms / 1000 / event.elapsed_seconds, eta)
+    elif event.stage != "synthesis":
+        log.info("%s", event.stage.capitalize())
+
+
+def run(args):
+    if args.list_engines or args.doctor:
+        records = _engines()
+        result = {"engines": records}
+        if args.doctor:
+            result.update(python=sys.version.split()[0], executable=sys.executable, ffmpeg=configure_ffmpeg(),
+                          default_engine=ec.DEFAULT_ENGINE)
+            if not args.json:
+                print(f"Python {result['python']} ({sys.executable})\nffmpeg: {result['ffmpeg'] or 'missing'}")
+                print(f"Default engine: {ec.DEFAULT_ENGINE}")
+        if not args.json:
+            for record in records:
+                status = "ready" if record["ready"] else "unavailable — " + record["reason"]
+                print(f"{record['engine']:14} {record['label']:38} {record['mode']} · {status}")
+                if args.doctor and record["model"]:
+                    print(f"  Model: {record['model']} · config cached: {record['config_cached']}")
+        return result
 
     if args.list_voices:
-        core.print_voices(args.engine)
-        return 0
+        if not args.json:
+            core.print_voices(args.engine)
+        return {"voices": [asdict(v) for v in core.get_engine(args.engine).voices()]}
 
     if args.list_matches:
         if not (args.gutenberg or args.author):
-            build_parser().error("--list-matches needs --gutenberg TITLE (and optionally --author)")
+            raise ValueError("--list-matches needs --gutenberg TITLE or --author.")
         matches = gutenberg.search(args.gutenberg or "", args.author, language=args.language)
         if not matches:
-            print("No matches. Try fewer words, or drop --author.")
-            return 1
-        print(f"{'id':>7}  {'downloads':>10}  formats            title — author")
-        for book in matches:
-            formats = ",".join(book.available_formats())
-            print(f"{book.id:>7}  {book.download_count:>10,}  {formats:<18} {book.title} — {book.author}")
-        print("\nConvert one with:  --gutenberg-id <id>")
-        return 0
+            raise ValueError("No matches. Try fewer words, or drop --author.")
+        if not args.json:
+            print(f"{'id':>7}  {'downloads':>10}  formats            title — author")
+            for book in matches:
+                formats = ",".join(book.available_formats())
+                print(f"{book.id:>7}  {book.download_count:>10,}  {formats:<18} {book.title} — {book.author}")
+            print("\nConvert one with:  --gutenberg-id <id>")
+        return {"matches": [asdict(book) for book in matches]}
 
-    chosen_sources = [bool(args.file_path), bool(args.gutenberg or args.gutenberg_id), bool(args.research)]
-    if sum(chosen_sources) > 1:
-        build_parser().error("Choose one source: a file path, a Gutenberg search, or --research.")
-
+    sources = [args.file_path, args.gutenberg, args.gutenberg_id, args.research]
+    if sum(x is not None for x in sources) > 1:
+        raise ValueError("Choose one source: a file, Gutenberg title or ID, or research topic.")
+    if not any(sources) and not args.preview:
+        raise ValueError("Choose a file, --gutenberg TITLE or --research TOPIC. See --help.")
+    if args.research and not args.name:
+        raise ValueError("--research needs --name; it names the audio file and the title.")
+    if args.chapters and not any(sources):
+        raise ValueError("--chapters requires a document.")
+    if args.lexicon:
+        core.load_lexicon(args.lexicon)
+    if not args.inspect and not args.text_only:
+        args.voice = core.validate_voice(args.engine, args.voice)
+        log.info("Engine %s · voice %s · %.2f×", args.engine, args.voice, args.speed)
     if args.research:
-        if not args.name:
-            build_parser().error("--research needs --name; it names the audio file and the title.")
-        try:
-            found = research(args.research, args.name, agent=args.agent, keep=args.save,
-                             on_progress=log.info)
-        except (ResearchError, ValueError) as ex:
-            log.error(str(ex))
-            return 1
+        found = research(args.research, args.name, agent=args.agent, keep=args.save, on_progress=log.info)
         args.file_path = str(found.path)
         args.mp3_meta = {**found.as_meta(), **args.mp3_meta}
         if found.notes_path:
-            log.info(f"Kept the cited report at {found.notes_path}")
+            log.info("Kept the cited report at %s", found.notes_path)
 
     if args.gutenberg or args.gutenberg_id:
-        if args.file_path:
-            build_parser().error("Give either a file path or a Gutenberg search, not both.")
-        try:
-            downloaded = gutenberg.fetch(
-                title=args.gutenberg,
-                author=args.author,
-                book_id=args.gutenberg_id,
-                language=args.language,
-                prefer=args.prefer,
-            )
-        except (gutenberg.GutenbergError, ValueError) as ex:
-            log.error(str(ex))
-            return 1
-        log.info(f"Converting '{downloaded.book.title}' by {downloaded.book.author}")
+        downloaded = gutenberg.fetch(title=args.gutenberg, author=args.author, book_id=args.gutenberg_id,
+                                    language=args.language, prefer=args.prefer)
         args.file_path = str(downloaded.path)
-        # Fill in metadata from the catalogue, without overriding anything given
-        # explicitly on the command line.
         args.mp3_meta = {**downloaded.as_meta(), **args.mp3_meta}
-        if not args.output:
+        if not args.output and not args.text_only:
             args.output = str(Path(downloaded.path).with_suffix(f".{args.fmt}").name)
-
-    if not args.file_path:
-        build_parser().error(
-            "Give a file path, search Project Gutenberg with --gutenberg TITLE, or "
-            "research a topic with --research TOPIC (or use --list-voices / --list-engines)"
-        )
-
     if args.name and not args.output:
-        # The name drives the audio filename, for any source.
-        args.output = f"{args.name}.{args.fmt}"
+        args.output = f"{args.name}.narration.txt" if args.text_only else f"{args.name}.{args.fmt}"
 
-    parser_configs = {
-        "first_page": args.first_page,
-        "last_page": args.last_page,
-        "force_ocr": args.force_ocr,
-        "use_docling": args.docling,
-    }
+    book = None
+    if args.file_path:
+        configs = dict(first_page=args.first_page, last_page=args.last_page,
+                       force_ocr=args.force_ocr, use_docling=args.docling)
+        selection = args.chapters or ("1" if args.preview else None)
+        book = core.prepare_document(args.file_path, args.engine, args.normalizer, configs,
+                                     args.preset, args.lexicon, selection)
+    if args.preview:
+        text = book.as_text() if book else core.apply_lexicon(core.PREVIEW_TEXT, core.load_lexicon(args.lexicon))
+        sample = split_text(text, min(450, core.get_engine(args.engine).max_chars))[0]
+        path = core.preview_voice(args.voice, args.speed, args.engine, text=sample, open_after=not args.json)
+        log.info("Preview: %s", path)
+        return {"preview": path, "voice": args.voice, "engine": args.engine}
 
-    log.info(
-        f"Source: {args.file_path}\nTTS Engine: {args.engine}\nVoice: {args.voice or '(engine default)'}\n"
-        f"Speed: {args.speed}\nFormat: {args.fmt}\nNormalizer: {args.normalizer}\n"
-        f"Metadata: {args.mp3_meta}\n--------------------"
-    )
+    if args.inspect or args.text_only:
+        info = dict(title=book.title, author=book.author, words=book.word_count, warnings=book.warnings,
+                    provenance=book.provenance, listening_seconds=round(book.duration_seconds(args.speed)),
+                    chapters=[{"number": n, "title": ch.title, "words": len(ch.text.split())}
+                              for n, ch in zip(book.provenance["chapter_numbers"], book.chapters, strict=True)])
+        if core.get_engine(args.engine).name == "kokoro":
+            # Reference throughput from the local Apple Silicon benchmark, not a device measurement.
+            info["generation_seconds_at_24x"] = round(book.duration_seconds(args.speed) / 24)
+        if args.text_only:
+            if args.output and Path(args.output).suffix.lower() != ".txt":
+                raise ValueError("--text-only requires a .txt output path.")
+            info["text"] = core.save_narration(book, args.output)
+            log.info("Wrote %s", info["text"])
+        if not args.json and args.inspect:
+            print(f"{book.title} — {book.author or 'Unknown author'}")
+            print(f"{len(book.chapters)} chapters · {book.word_count:,} words · "
+                  f"about {info['listening_seconds'] / 60:.1f} minutes of narration")
+            if "generation_seconds_at_24x" in info:
+                print(f"Approximate Kokoro generation time at 24×: {info['generation_seconds_at_24x']} seconds")
+            for ch in info["chapters"]:
+                print(f"{ch['number']:>3}. {ch['title']} ({ch['words']:,} words)")
+            for key in ("normalization_counts", "excluded_blocks", "ocr_pages", "unreadable_pages"):
+                if counts := book.provenance.get(key):
+                    print(f"{key.replace('_', ' ').capitalize()}: {counts}")
+        for warning in book.warnings:
+            log.warning("%s", warning)
+        return info
 
-    try:
-        output_path = core.file_to_audio(
-            args.file_path,
-            output_path=args.output,
-            mp3_meta=args.mp3_meta,
-            voice=args.voice,
-            speed=args.speed,
-            engine=args.engine,
-            fmt=args.fmt,
-            normalizer=args.normalizer,
-            write_text_file=args.save,
-            write_transcript=args.transcript,
-            parser_configs=parser_configs,
-            resume=not args.no_resume,
-        )
-    except (NormalizerUnavailable, EngineUnavailable) as ex:
-        # A missing model server or API key is a setup problem, not a crash.
-        log.error(str(ex))
-        return 1
-
-    extras = [x for x, on in ((".txt", args.save), (".srt", args.transcript)) if on]
-    log.info(f"Wrote {output_path}" + (f" (plus {', '.join(extras)})" if extras else ""))
-    return 0
+    result = core.render_audiobook(book, args.output, mp3_meta=args.mp3_meta, voice=args.voice, speed=args.speed,
+                                   engine=args.engine, fmt=args.fmt, write_text_file=args.save,
+                                   write_transcript=args.transcript, resume=not args.no_resume,
+                                   cache_dir=args.cache_dir, on_event=_progress)
+    speech = result.speech
+    files = [p for p in (result.path, result.text_path, speech.transcript) if p]
+    log.info("Wrote %s", ", ".join(map(str, files)))
+    return dict(files=files, voice=speech.voice, engine=speech.engine, duration_ms=speech.duration_ms,
+                chapters=len(speech.chapters), reused=speech.reused, stage_seconds=result.stage_seconds, warnings=result.warnings)
 
 
 if __name__ == "__main__":

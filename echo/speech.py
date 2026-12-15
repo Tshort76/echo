@@ -16,18 +16,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import shutil
 import tempfile
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from echo import defaults
 from echo.audio import assemble as asm
 from echo.audio.assemble import FORMATS, ChapterMark
+from echo.audio.chunk_cache import clean_resume
 from echo.audio.engines import SpeechEngine, get_engine
 from echo.audio.mp3_utils import add_meta_fields
 from echo.audio.tts import ProgressCallback, synthesize_script
 from echo.errors import AssemblyError
+from echo.progress import SpeechControl, SpeechEventCallback, SpeechProgress, report_event
 from echo.script import Script, ScriptChapter, Segment, Utterance
 from echo.text import split_text
 
@@ -57,6 +61,8 @@ class SpeechResult:
     engine: str = ""
     voice: str = ""
     segments: int = 0
+    stage_seconds: dict[str, float] = field(default_factory=dict)
+    reused: int = 0
 
 
 def script_from_chapters(chapters: list[Chapter], max_chars: int, title: str = None, author: str = None) -> Script:
@@ -101,12 +107,17 @@ async def aspeak_script(
     max_retries: int = None,
     retry_backoff: float = None,
     on_progress: ProgressCallback = None,
+    on_event: SpeechEventCallback | None = None,
+    control: SpeechControl | None = None,
+    cache_dir: str | Path | None = None,
 ) -> SpeechResult:
     """Synthesize a prepared Script into one chaptered file. See :func:`speak_chapters`."""
     resolved = _resolve_engine(engine)
     resolved.check_available()
     voice = voice or resolved.default_voice()
     speed = defaults.SPEED if speed is None else speed
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("Speech speed must be a finite positive number")
     out_path = Path(out_path).expanduser()
     fmt = _resolve_format(out_path, fmt)
     out_path = out_path.with_suffix(f".{fmt}")
@@ -117,8 +128,36 @@ async def aspeak_script(
     # Chunks go there too, unless the caller opted into resuming across calls.
     if work_dir is not None:
         Path(work_dir).mkdir(parents=True, exist_ok=True)
+    if control is not None:
+        await control.checkpoint()
     scratch = Path(tempfile.mkdtemp(prefix="echo-", dir=work_dir))
     chunks_dir = Path(resume_dir).expanduser() if resume_dir is not None else scratch / "chunks"
+    started = time.monotonic()
+    stage_seconds: dict[str, float] = {}
+    reused = 0
+
+    def synthesis_update(event: SpeechProgress) -> None:
+        nonlocal reused
+        reused = event.reused
+        report_event(on_event, replace(event, elapsed_seconds=time.monotonic() - started))
+
+    def emit(stage: str, audio_ms: int) -> None:
+        if on_event is not None:
+            report_event(
+                on_event,
+                SpeechProgress(
+                    stage=stage,
+                    chapter=None,
+                    chapter_index=None,
+                    chapter_count=len(script.chapters),
+                    completed_chars=script.char_count,
+                    total_chars=script.char_count,
+                    audio_ms=audio_ms,
+                    elapsed_seconds=time.monotonic() - started,
+                    reused=reused,
+                ),
+            )
+
     try:
         segments = await synthesize_script(
             script,
@@ -130,8 +169,13 @@ async def aspeak_script(
             max_retries=max_retries,
             retry_backoff=retry_backoff,
             on_progress=on_progress,
+            on_event=synthesis_update,
+            control=control,
+            cache_dir=cache_dir,
+            require_metadata=transcript,
         )
-        expected = len(script.utterances())
+        utterances = script.utterances()
+        expected = len(utterances)
         if len(segments) != expected:
             raise AssemblyError(
                 f"Expected {expected} audio chunk(s) but got {len(segments)}; "
@@ -143,50 +187,97 @@ async def aspeak_script(
         # output's timeline. Without this a 1.5x Gemini book had chapter marks that
         # drifted 50% late.
         factor = 1.0 / tempo if tempo else 1.0
+        segment_spans = _apply_pauses(utterances, segments, factor)
         marks = [m.scaled(factor) for m in _chapter_marks(script, segments)]
+        audio_ms = marks[-1].end_ms if marks else 0
+        stage_seconds["synthesis"] = time.monotonic() - started
 
-        await asyncio.to_thread(
-            asm.assemble,
-            [s.path for s in segments],
-            out_path,
-            fmt=fmt,
-            chapters=marks,
-            title=title,
-            author=author,
-            speed=tempo,
-            bitrate=bitrate,
-            scratch_dir=scratch,
-        )
+        # Publish only after the stages finish. Staging on the destination
+        # filesystem lets us replace an existing output atomically.
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".echo-render-", dir=out_path.parent) as staging:
+            staged_audio = Path(staging) / out_path.name
+            emit("assembly", audio_ms)
+            if control is not None:
+                await control.checkpoint()
+            phase_started = time.monotonic()
+            await asyncio.to_thread(
+                asm.assemble,
+                [s.path for s in segments],
+                staged_audio,
+                fmt=fmt,
+                chapters=marks,
+                title=title,
+                author=author,
+                speed=tempo,
+                bitrate=bitrate,
+                scratch_dir=scratch,
+                segment_spans_ms=segment_spans,
+            )
+            stage_seconds["assembly"] = time.monotonic() - phase_started
+            emit("metadata", audio_ms)
+            if control is not None:
+                await control.checkpoint()
+            phase_started = time.monotonic()
+            staged_srt = None
+            if transcript:
+                if all(s.timings for s in segments):
+                    staged_srt = await asyncio.to_thread(asm.write_srt, staged_audio, _timings(segments, factor))
+                elif any(s.timings for s in segments):
+                    log.warning("Some chunks have no word timings; no partial transcript written")
+                else:
+                    log.info(f"{resolved.label} does not report word timings; no transcript written")
 
-        srt = None
-        if transcript:
-            if any(s.timings for s in segments):
-                srt = await asyncio.to_thread(asm.write_srt, out_path, _timings(segments, factor))
-            else:
-                log.info(f"{resolved.label} does not report word timings; no transcript written")
-
-        await asyncio.to_thread(add_meta_fields, out_path, image_path=cover, title=title, author=author)
+            await asyncio.to_thread(add_meta_fields, staged_audio, image_path=cover, title=title, author=author)
+            if control is not None:
+                await control.checkpoint()
+            srt = staged_srt.replace(out_path.with_suffix(".srt")) if staged_srt else None
+            staged_audio.replace(out_path)
+            stage_seconds["metadata"] = time.monotonic() - phase_started
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
     # Only after success: resume chunks surviving a failure is the point of them.
     if resume_dir is not None:
-        asm.cleanup(chunks_dir)
+        clean_resume(segments, chunks_dir)
+    emit("done", audio_ms)
     return SpeechResult(
         path=out_path,
         chapters=marks,
-        duration_ms=marks[-1].end_ms if marks else 0,
+        duration_ms=audio_ms,
         transcript=srt,
         engine=resolved.name,
         voice=voice,
         segments=len(segments),
+        stage_seconds=stage_seconds,
+        reused=reused,
     )
+
+
+def _apply_pauses(utterances: list[Utterance], segments: list[Segment], factor: float) -> list[int | None] | None:
+    """Extend segment spans with any extra silence needed before the next chunk."""
+    if not any(u.pause_after_ms for u in utterances[:-1]):
+        return None
+    spans: list[int | None] = [None] * len(segments)
+    for i, utterance in enumerate(utterances[:-1]):
+        if utterance.pause_after_ms <= 0:
+            continue
+        segment = segments[i]
+        target_ms = round(utterance.pause_after_ms / factor)
+        missing_ms = target_ms - asm.trailing_silence_ms(segment.path, target_ms)
+        if missing_ms > 0:
+            segment.duration_ms += missing_ms
+            spans[i] = segment.duration_ms
+    return spans
 
 
 def _chapter_marks(script: Script, segments: list[Segment]) -> list[ChapterMark]:
     durations: list[list[int]] = [[] for _ in script.chapters]
-    for i, segment in enumerate(segments):
-        durations[script.chapter_of(i)].append(segment.duration_ms)
+    offset = 0
+    for index, chapter in enumerate(script.chapters):
+        end = offset + len(chapter.utterances)
+        durations[index].extend(segment.duration_ms for segment in segments[offset:end])
+        offset = end
     return asm.chapter_marks([c.title for c in script.chapters], durations)
 
 
@@ -239,6 +330,9 @@ def speak_chapters(
     max_retries: int = None,
     retry_backoff: float = None,
     on_progress: ProgressCallback = None,
+    on_event: SpeechEventCallback | None = None,
+    control: SpeechControl | None = None,
+    cache_dir: str | Path | None = None,
 ) -> SpeechResult:
     """Speak titled chapters of plain text into one chaptered audio file.
 
@@ -264,6 +358,9 @@ def speak_chapters(
             reports timings.
         max_retries, retry_backoff: per-utterance retry policy.
         on_progress: ``on_progress(done, total)`` in utterances.
+        on_event: structured synthesis, assembly and completion progress.
+        control: caller-managed pause, resume and cancellation.
+        cache_dir: opt-in persistent audio and timing cache across conversions.
 
     Returns:
         :class:`SpeechResult` with the path and each chapter's start and end.
@@ -294,6 +391,9 @@ def speak_chapters(
             max_retries=max_retries,
             retry_backoff=retry_backoff,
             on_progress=on_progress,
+            on_event=on_event,
+            control=control,
+            cache_dir=cache_dir,
         )
     )
 

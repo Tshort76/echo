@@ -48,7 +48,7 @@ flowchart LR
 | `chunk_size` | `8000` characters | upper bound per request, before the engine's own limit |
 | `work_dir` | the system temp directory | parent for the private scratch folder |
 | `resume_dir` | none | opt-in folder whose chunks survive a failure and are reused |
-| `transcript` | `false` | also write an `.srt`, when the engine reports timings |
+| `transcript` | `false` | write an `.srt` if all chunks have word timings, when the engine reports timings |
 | `max_retries`, `retry_backoff` | `3`, `2.0` seconds | attempts per chunk, and the first delay (doubling after) |
 | `on_progress` | none | called with `(done, total)` in utterances |
 
@@ -153,15 +153,21 @@ flowchart LR
 | `--first-page`, `--last-page` | a PDF page range |
 | `--force-ocr` | OCR every PDF page |
 | `--docling` | extract with Docling |
-| `--save` | also write the narrated text as `.txt` |
-| `--transcript` | also write an `.srt` |
+| `--save` | write `.narration.txt` beside the audiobook |
+| `--transcript` | write an `.srt` if all chunks have word timings |
 | `--no-resume` | ignore chunks from an interrupted run |
 | `--list-voices`, `--list-engines` | print and exit |
+| `--inspect`, `--preview`, `--text-only` | analyze, audition or export the selected text |
+| `--chapters` | one-based chapter ranges, for example `1,3-5` |
+| `--preset` | natural, audiobook, study, technical or news |
+| `--lexicon` | JSON or YAML pronunciation overrides |
+| `--cache-dir` | persistent audio and timing cache, disabled by default |
+| `--doctor`, `--json` | run diagnostics or request JSON output for a command |
 | `--debug` | verbose logging |
 
 </details>
 
-`bulk_generate.py` takes a folder plus `-e`, `-v`, `-s`, `-f` and `--rename`, which normalizes source filenames in place before converting.
+`bulk_generate.py` takes a folder plus `-e`, `-v`, `-s`, `-f` and `--rename`, which normalizes source filenames in place before converting. It also accepts `--preset`, `--lexicon`, `--cache-dir` and `--overwrite`.
 
 ## Constants that are not configurable
 
@@ -177,7 +183,7 @@ flowchart LR
 | Gutenberg HTTP timeout and retries | 60 seconds, 3 attempts | `echo_app/gutenberg.py:35` |
 | Research progress line | at least every 45 seconds | `echo_app/research.py:56` |
 | Deep Research agent ids | dated previews, e.g. `deep-research-preview-04-2026` | `echo_app/research.py:44` |
-| Preview sample text | two fixed sentences | `echo_app/core.py:74` |
-| The progress log line | `Progress Report: NN%` | `echo/audio/tts.py`; the GUI parses it, so it must not change |
+| Preview sample text | selected book passage or two sample sentences | `echo_app/core.py:74` |
+| The progress log line | `Progress Report: NN%` | `echo/audio/tts.py`; the GUI uses structured events independently |
 
 *Generated from 8ed0ecc on 2026-09-28.*

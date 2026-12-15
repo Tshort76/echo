@@ -12,9 +12,26 @@ tested without starting workers. The widgets live in ``gui.app``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from PySide6.QtCore import QObject, Signal
+
+
+def write_private_json(path: Path, value) -> None:
+    """Atomically store local settings or queued text in an owner-only file."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(value, handle, ensure_ascii=False)
+            handle.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 @dataclass(slots=True)
@@ -85,6 +102,33 @@ class ConversionQueue(QObject):
         self.current = None
         self.changed.emit()
 
+    def defer_current(self) -> None:
+        if self.current is not None:
+            self._pending.insert(0, self.current)
+            self.finish_current()
+
+    def save(self, path: Path) -> None:
+        jobs = [self.current, *self._pending] if self.current else self._pending
+        if not jobs:
+            path.unlink(missing_ok=True)
+            return
+        write_private_json(path, [asdict(job) for job in jobs])
+
+    def restore(self, path: Path) -> None:
+        if not path.is_file():
+            return
+        from echo_app.narration import PreparedChapter, PreparedDocument
+
+        jobs = []
+        for raw in json.loads(path.read_text(encoding="utf-8")):
+            job = ConversionJob(**raw)
+            if prepared := job.params.get("prepared"):
+                prepared["chapters"] = [PreparedChapter(**chapter) for chapter in prepared["chapters"]]
+                job.params["prepared"] = PreparedDocument(**prepared)
+            jobs.append(job)
+        self._pending.extend(jobs)
+        self.changed.emit()
+
     def holds_output(self, output_path: str) -> bool:
         """Is some queued (or running) job already writing to this path?
 
@@ -92,4 +136,4 @@ class ConversionQueue(QObject):
         same book twice, and the second run would clobber the first's output.
         """
         jobs = list(self._pending) + ([self.current] if self.current else [])
-        return any(j.output_path == str(output_path) for j in jobs)
+        return any(Path(j.output_path).expanduser().resolve() == Path(output_path).expanduser().resolve() for j in jobs)

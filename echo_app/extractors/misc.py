@@ -8,7 +8,7 @@ there is nothing to infer. Reading order follows the spine rather than
 import logging
 from pathlib import Path
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from ebooklib import ITEM_DOCUMENT, epub
 
 from echo_app.document import Block, BlockKind, Document
@@ -30,6 +30,8 @@ _TAG_KINDS = {
     "pre": (BlockKind.CODE, 0),
     "figcaption": (BlockKind.FIGURE, 0),
 }
+_CONTAINERS = {"address", "article", "aside", "dd", "div", "dl", "dt", "footer", "header", "main", "ol", "section", "ul"}
+_VERBATIM = {BlockKind.TABLE, BlockKind.CODE, BlockKind.FIGURE, BlockKind.FOOTNOTE}
 
 
 def _spine_documents(book: epub.EpubBook) -> list:
@@ -46,26 +48,67 @@ def _spine_documents(book: epub.EpubBook) -> list:
 
 def _blocks_from_html(html: bytes) -> list[Block]:
     soup = BeautifulSoup(html, "html.parser")
-    for junk in soup(["script", "style", "nav"]):
+    for junk in soup(["script", "style", "nav", "head"]):
         junk.decompose()
 
     blocks: list[Block] = []
-    body = soup.body or soup
-    for el in body.find_all(list(_TAG_KINDS), recursive=True):
-        # Skip a <p> nested inside a <blockquote> etc.; the outer tag already
-        # captured its text.
-        if el.find_parent(["blockquote", "table", "pre", "li"]) is not None:
-            continue
-        kind, level = _TAG_KINDS[el.name]
-        text = " ".join(el.get_text(" ", strip=True).split())
-        if text:
-            blocks.append(Block(kind=kind, text=text, level=level))
+    for reference in soup.select('[epub\\:type~="noteref"], [role="doc-noteref"]'):
+        reference.decompose()
 
-    if not blocks:
-        # Some EPUBs use bare divs; fall back to the whole document as prose.
-        text = " ".join(body.get_text(" ", strip=True).split())
-        if text:
-            blocks.append(Block(kind=BlockKind.PARAGRAPH, text=text))
+    def walk(container: Tag, kind: BlockKind = BlockKind.PARAGRAPH, level: int = 0) -> None:
+        pending: list[str] = []
+
+        def flush() -> None:
+            value = " ".join("".join(pending).split())
+            if value:
+                blocks.append(Block(kind, value, level=level))
+            pending.clear()
+
+        def visit(node) -> None:
+            if isinstance(node, Comment):
+                return
+            if isinstance(node, NavigableString):
+                pending.append(str(node))
+                return
+            if not isinstance(node, Tag):
+                return
+            if node.name == "br":
+                pending.append(" ")
+                return
+
+            types = (node.get("epub:type") or "").split()
+            role = node.get("role")
+            if {"footnote", "endnote"} & set(types) or role in {"doc-footnote", "doc-endnote"}:
+                child_kind, child_level = BlockKind.FOOTNOTE, 0
+            elif "pagebreak" in types or role == "doc-pagebreak":
+                child_kind, child_level = BlockKind.PAGE_ARTIFACT, 0
+            else:
+                child_kind, child_level = _TAG_KINDS.get(node.name, (kind, level))
+                if node.name == "p" and kind in (BlockKind.QUOTE, BlockKind.LIST):
+                    child_kind = kind
+
+            if child_kind == BlockKind.PAGE_ARTIFACT:
+                # A page marker can occur inside a sentence.
+                return
+            if child_kind in _VERBATIM:
+                flush()
+                value = " ".join(node.get_text(" ", strip=True).split())
+                if value:
+                    blocks.append(Block(child_kind, value))
+            elif node.name in _TAG_KINDS or node.name in _CONTAINERS:
+                flush()
+                walk(node, child_kind, child_level)
+            else:
+                # Inline elements share the parent buffer, including punctuation
+                # immediately outside an emphasized span.
+                for child in node.children:
+                    visit(child)
+
+        for child in container.children:
+            visit(child)
+        flush()
+
+    walk(soup.body or soup)
     return blocks
 
 
@@ -74,8 +117,9 @@ def extract_epub(epub_path: str | Path) -> Document:
     epub_path = Path(epub_path)
     book = epub.read_epub(str(epub_path))
 
+    items = _spine_documents(book)
     blocks: list[Block] = []
-    for item in _spine_documents(book):
+    for item in items:
         blocks.extend(_blocks_from_html(item.content))
 
     def _meta(name: str) -> str | None:
@@ -93,7 +137,7 @@ def extract_epub(epub_path: str | Path) -> Document:
         source_path=epub_path,
         provenance={
             "backend": "ebooklib",
-            "documents": len(_spine_documents(book)),
+            "documents": len(items),
             "gutenberg_stripped": stripped,
         },
     )

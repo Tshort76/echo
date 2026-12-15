@@ -20,12 +20,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
+import tempfile
+import time
 from pathlib import Path
 from typing import Callable
 
 from echo import defaults
+from echo.audio.chunk_cache import ChunkCache, audio_key, metadata_path, read_segment, write_metadata
 from echo.audio.engines import EngineUnavailable, SpeechEngine, get_engine
-from echo.errors import SynthesisError
+from echo.errors import SynthesisCancelled, SynthesisError
+from echo.progress import SpeechControl, SpeechEventCallback, SpeechProgress, report_event
 from echo.script import Script, Segment, Utterance
 
 log = logging.getLogger(__name__)
@@ -78,25 +83,43 @@ async def _synthesize_one(
     path: Path,
     attempts: int,
     backoff: float,
+    control: SpeechControl | None,
 ) -> Segment:
     last_error: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            result = await engine.synthesize(utterance.text, utterance.voice or voice, speed, path)
-            duration = result.duration_ms or _usable(path)
-            if not duration:
-                raise EngineUnavailable(f"chunk {index} was written but contains no audio")
-            return Segment(index=index, path=path, duration_ms=duration, timings=result.timings)
-        except Exception as ex:
-            last_error = ex
-            path.unlink(missing_ok=True)
-            if attempt < attempts:
+    with tempfile.TemporaryDirectory(prefix=".synthesize-", dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        for attempt in range(1, attempts + 1):
+            if control is not None:
+                await control.checkpoint()
+            try:
+                result = await engine.synthesize(utterance.text, utterance.voice or voice, speed, staged)
+                duration = result.duration_ms or _usable(staged)
+                if duration <= 0 or not staged.stat().st_size:
+                    raise EngineUnavailable(f"chunk {index} was written but contains no audio")
+                segment = Segment(index=index, path=staged, duration_ms=duration, timings=result.timings)
+                write_metadata(segment)
+                metadata_path(staged).replace(metadata_path(path))
+                staged.replace(path)
+                segment.path = path
+                return segment
+            except Exception as ex:
+                last_error = ex
+                staged.unlink(missing_ok=True)
+                if attempt == attempts:
+                    break
                 delay = backoff * (2 ** (attempt - 1))
                 log.warning(
                     f"Chunk {index} failed on attempt {attempt}/{attempts} "
                     f"({type(ex).__name__}: {str(ex)[:120]}); retrying in {delay:.1f}s"
                 )
-                await asyncio.sleep(delay)
+                if control is not None:
+                    # A cancellation during network backoff need not wait out the retry.
+                    ends_at = time.monotonic() + delay
+                    while time.monotonic() < ends_at:
+                        await control.checkpoint()
+                        await asyncio.sleep(max(0.0, min(0.1, ends_at - time.monotonic())))
+                else:
+                    await asyncio.sleep(delay)
 
     raise SynthesisError(f"chunk {index} failed after {attempts} attempts: {last_error}") from last_error
 
@@ -111,11 +134,18 @@ async def synthesize_script(
     max_retries: int = None,
     retry_backoff: float = None,
     on_progress: ProgressCallback = None,
+    on_event: SpeechEventCallback | None = None,
+    control: SpeechControl | None = None,
+    cache_dir: Path | None = None,
+    require_metadata: bool = False,
 ) -> list[Segment]:
     """Synthesize every utterance in ``script``, returning segments in order.
 
     ``on_progress(done, total)`` is called once up front and after each utterance.
     """
+    started = time.monotonic()
+    if control is not None:
+        await control.checkpoint()
     engine = engine or get_engine()
     engine.check_available()
     voice = voice or engine.default_voice()
@@ -125,6 +155,8 @@ async def synthesize_script(
         for v in {voice} | {u.voice for u in script.utterances() if u.voice}:
             check_voice(v)
     speed = defaults.SPEED if speed is None else speed
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("Speech speed must be a finite positive number")
     engine_speed = speed if engine.supports_speed else 1.0
     max_retries = defaults.MAX_RETRIES if max_retries is None else max(1, max_retries)
     retry_backoff = defaults.RETRY_BACKOFF_SECONDS if retry_backoff is None else retry_backoff
@@ -138,22 +170,63 @@ async def synthesize_script(
     paths = [
         _segment_path(chunks_dir, i, engine, u.voice or voice, engine_speed, u.text) for i, u in enumerate(utterances)
     ]
+    cache = ChunkCache(Path(cache_dir)) if cache_dir is not None else None
+    identity = getattr(engine, "cache_identity", engine.name)
+    keys = [audio_key(identity, u.voice or voice, engine_speed, u.text) for u in utterances] if cache else []
 
     reused = 0
     todo: list[int] = []
-    for i in range(len(utterances)):
-        path = paths[i]
-        duration = _usable(path) if resume else 0
-        if duration:
-            segments[i] = Segment(index=i, path=path, duration_ms=duration)
+    done_chars = 0
+    raw_audio_ms = 0
+    for i, path in enumerate(paths):
+        if control is not None:
+            await control.checkpoint()
+        segment = read_segment(path, i, allow_legacy=not require_metadata) if resume else None
+        if segment is None and cache is not None:
+            segment = cache.get(keys[i], path, i)
+        if segment is not None:
+            segments[i] = segment
+            done_chars += len(utterances[i])
+            raw_audio_ms += segment.duration_ms
             reused += 1
         else:
             todo.append(i)
 
     if reused:
-        log.info(f"Resuming: {reused} of {len(utterances)} chunk(s) already synthesized in {chunks_dir}")
+        log.info(f"Reusing {reused} of {len(utterances)} previously synthesized chunk(s)")
     done = reused
+    reused_chars = done_chars
+    chapter_indexes = [i for i, chapter in enumerate(script.chapters) for _ in chapter.utterances]
+    first_pending = iter(todo)
+    next_pending = next(first_pending, None)
+    rendered_started = time.monotonic()
+
+    def emit(index: int | None) -> None:
+        if on_event is None:
+            return
+        chapter_index = chapter_indexes[index] if index is not None else None
+        remaining = total_chars - done_chars
+        rendered_chars = done_chars - reused_chars
+        elapsed = time.monotonic() - rendered_started
+        eta = (elapsed * remaining / rendered_chars) if rendered_chars and remaining else None
+        report_event(
+            on_event,
+            SpeechProgress(
+                stage="synthesis",
+                chapter=script.chapters[chapter_index].title if chapter_index is not None else None,
+                chapter_index=chapter_index + 1 if chapter_index is not None else None,
+                chapter_count=len(script.chapters),
+                completed_chars=done_chars,
+                total_chars=total_chars,
+                audio_ms=round(raw_audio_ms * engine_speed / speed),
+                elapsed_seconds=time.monotonic() - started,
+                eta_seconds=eta,
+                reused=reused,
+            ),
+        )
+
     _report(on_progress, done, len(utterances))
+    emit(next_pending)
     if not todo:
         log.info("Progress Report: 100%")
         return [s for s in segments if s is not None]
@@ -166,11 +239,9 @@ async def synthesize_script(
         log.info(f"{engine.label} has no rate control; {speed}x will be applied when the audio is joined")
 
     semaphore = asyncio.Semaphore(max(1, engine.max_concurrency))
-    done_chars = sum(len(utterances[i]) for i in range(len(utterances)) if segments[i] is not None)
-    progress_lock = asyncio.Lock()
 
     async def worker(index: int) -> Segment:
-        nonlocal done_chars, done
+        nonlocal done_chars, done, raw_audio_ms, next_pending
         async with semaphore:
             segment = await _synthesize_one(
                 engine,
@@ -181,16 +252,26 @@ async def synthesize_script(
                 paths[index],
                 max_retries,
                 retry_backoff,
+                control,
             )
-        async with progress_lock:
+            if cache is not None:
+                cache.put(keys[index], segment)
+            segments[index] = segment
             done_chars += len(utterances[index])
+            raw_audio_ms += segment.duration_ms
             done += 1
-            # The GUI parses this exact string into its progress bar.
             log.info(f"Progress Report: {done_chars / total_chars:.0%}")
             _report(on_progress, done, len(utterances))
+            # Report the earliest unfinished chunk. Parallel engines may
+            # finish a chapter before an earlier one has caught up.
+            while next_pending is not None and segments[next_pending] is not None:
+                next_pending = next(first_pending, None)
+            emit(next_pending if next_pending is not None else index)
         return segment
 
     results = await asyncio.gather(*(worker(i) for i in todo), return_exceptions=True)
+    if (control is not None and control.cancelled) or any(isinstance(r, SynthesisCancelled) for r in results):
+        raise SynthesisCancelled("Conversion cancelled.")
 
     failures: list[str] = []
     for index, result in zip(todo, results, strict=True):

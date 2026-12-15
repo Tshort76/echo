@@ -31,6 +31,7 @@ imageio-ffmpeg==0.7.0       # a static ffmpeg per platform, so no separate insta
 pymupdf==2.0                # PDF text extraction and built-in Tesseract OCR
 EbookLib==0.20              # EPUB parsing
 beautifulsoup4==4.15.0      # EPUB/HTML text extraction
+PyYAML==6.0.3               # per-book pronunciation files
 
 # Audio is joined by ffmpeg (see echo/audio/assemble.py). imageio-ffmpeg ships a
 # static build with the MP3 and AAC encoders for macOS, Linux and Windows, so a pip

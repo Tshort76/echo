@@ -21,6 +21,8 @@ class Utterance:
     text: str
     #: Overrides the run's default voice when set (per-chapter or per-speaker).
     voice: str | None = None
+    #: Minimum silence after the utterance at the final playback speed.
+    pause_after_ms: int = 0
 
     def __len__(self) -> int:
         return len(self.text)

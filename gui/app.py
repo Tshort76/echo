@@ -11,12 +11,15 @@ rather than failing once a conversion has started.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import sys
+from copy import deepcopy
 from importlib.util import find_spec
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSize, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QSize, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QAction, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication,
@@ -39,6 +42,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStyle,
@@ -49,22 +53,26 @@ from PySide6.QtWidgets import (
 
 import echo_app.constants as ec
 from echo.audio.assemble import FORMATS
+from echo_app.extractors import SUPPORTED_SUFFIXES
+from echo_app.narration import PRESETS, global_lexicon_path, load_lexicon, preset_speed
 from echo_app.normalize import available_normalizers
 from gui import sources as gs
 from gui import style as gstyle
 from gui import voices as gv
-from gui.jobs import ConversionJob, ConversionQueue
+from gui.jobs import ConversionJob, ConversionQueue, write_private_json
+from gui.narration import NarrationReview, VoiceComparison, edit_pronunciations, excerpt
 from gui.style import apply_theme
 from gui.workers import (
     ConversionWorker,
     GutenbergDownloadWorker,
     GutenbergSearchWorker,
+    PreparationWorker,
     PreviewWorker,
     ResearchWorker,
     open_in_default_app,
 )
 
-SUPPORTED_INPUTS = "Supported files (*.txt *.md *.pdf *.epub);;All files (*)"
+SUPPORTED_INPUTS = f"Supported files ({' '.join(f'*{s}' for s in SUPPORTED_SUFFIXES)});;All files (*)"
 FORMAT_BLURBS = {
     "m4b": "M4B — audiobook with chapter marks",
     "mp3": "MP3 — plays everywhere, chapters in podcast apps",
@@ -176,13 +184,41 @@ class VoicePicker(QFrame):
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(8)
         # Row 0 — filters
-        grid.addWidget(QLabel("Language:"), 0, 0)
-        grid.addWidget(self.lang_combo, 0, 1)
-        grid.addWidget(QLabel("Gender:"), 0, 2)
-        grid.addWidget(self.gender_combo, 0, 3)
+        self.filters_btn = QToolButton()
+        self.filters_btn.setObjectName("disclosure")
+        self.filters_btn.setText("Engine and voice filters")
+        self.filters_btn.setCheckable(True)
+        self.filters_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.filters_btn.setArrowType(Qt.RightArrow)
+        self.filters_btn.toggled.connect(self._toggle_filters)
+        self.filters = QWidget()
+        filters_row = QHBoxLayout(self.filters)
+        filters_row.setContentsMargins(0, 0, 0, 0)
+        filters_row.addWidget(QLabel("Language:"))
+        filters_row.addWidget(self.lang_combo)
+        filters_row.addWidget(QLabel("Gender:"))
+        filters_row.addWidget(self.gender_combo)
+        filters_row.addStretch(1)
+        self.filters.hide()
         grid.setColumnStretch(4, 1)
-        # Row 1 — the voice selector (with preview on the right)
-        grid.addLayout(pick_row, 1, 0, 1, 5)
+        grid.addLayout(pick_row, 0, 0, 1, 5)
+        grid.addWidget(self.filters_btn, 1, 0, Qt.AlignLeft)
+        grid.addWidget(self.filters, 2, 0, 1, 5)
+
+    def _toggle_filters(self, visible: bool) -> None:
+        self.filters.setVisible(visible)
+        self.filters_btn.setArrowType(Qt.DownArrow if visible else Qt.RightArrow)
+
+    def select_voice(self, voice: str) -> None:
+        if self.voice_combo.isEditable():
+            self.voice_combo.setEditText(voice)
+            return
+        if voice and self.voice_combo.findData(voice) < 0:
+            self.lang_combo.setCurrentIndex(0)
+            self.gender_combo.setCurrentIndex(0)
+        row = self.voice_combo.findData(voice)
+        if row >= 0:
+            self.voice_combo.setCurrentIndex(row)
 
     def _reload_filters(self) -> None:
         """Rebuild the language list for the current engine's voices."""
@@ -362,6 +398,8 @@ class SettingsDialog(QDialog):
             "On by default: a re-run skips passages already synthesized. Untick to "
             "start the whole book again."
         )
+        self.cache = QCheckBox("Reuse narration across conversions")
+        self.cache.setToolTip("Keep a local audio cache for repeated passages. Uses additional disk space.")
         self.verbosity = QComboBox()
         self.verbosity.addItem("Info", logging.INFO)
         self.verbosity.addItem("Errors only", logging.ERROR)
@@ -392,6 +430,7 @@ class SettingsDialog(QDialog):
         vis_form.addRow("", self.save_text)
         vis_form.addRow("", self.write_transcript)
         vis_form.addRow("", self.resume)
+        vis_form.addRow("", self.cache)
         vis_form.addRow("Output verbosity:", verb_row)
         vis_form.addRow("Appearance:", appear_row)
 
@@ -399,6 +438,18 @@ class SettingsDialog(QDialog):
         norm_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         norm_form.setVerticalSpacing(10)
         norm_form.addRow("Text normalization:", norm_row)
+        self.preset = QComboBox()
+        for preset in PRESETS:
+            self.preset.addItem(preset.title(), preset)
+        self.preset.setToolTip("Apply a pacing and text preparation preset. You can adjust the speed afterward.")
+        norm_form.addRow("Narration preset:", self.preset)
+        self.book_lexicon = QPushButton("This book…")
+        self.global_lexicon = QPushButton("All books…")
+        lexicons = QHBoxLayout()
+        lexicons.addWidget(self.book_lexicon)
+        lexicons.addWidget(self.global_lexicon)
+        lexicons.addStretch()
+        norm_form.addRow("Pronunciations:", lexicons)
 
         def heading(text: str) -> QLabel:
             label = QLabel(text)
@@ -887,15 +938,23 @@ class FitScrollArea(QScrollArea):
 # Convert File tab
 # --------------------------------------------------------------------------- #
 class ConvertTab(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, state: QSettings | None = None, cache_dir: Path | None = None):
         super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._state = state
+        self._cache_dir = cache_dir
 
         # The chosen source. The input field describes it; this holds the truth.
         self._source: gs.SourceSelection | None = None
+        self._suggested_meta: dict[str, str] = {}
+        self._lexicon: dict[str, str] = {}
+        self._reviewed = None
+        self._reviewed_for = None
+        self._review_stale = False
 
         self.input_edit = QLineEdit()
         self.input_edit.setReadOnly(True)
-        self.input_edit.setPlaceholderText("Choose a file, a Gutenberg book, or a research topic →")
+        self.input_edit.setPlaceholderText("Drop a document here or choose a source")
 
         # One split button rather than three: clicking the body browses (the common
         # case), the arrow offers the other two sources.
@@ -961,6 +1020,7 @@ class ConvertTab(QWidget):
         self.format_combo.currentIndexChanged.connect(self._sync_output_suffix)
 
         self.output_edit = QLineEdit()
+        self.output_edit.setPlaceholderText("Choose a source to suggest an output file")
         output_browse = QPushButton("Browse…")
         output_browse.clicked.connect(self._pick_output)
         output_row = self._row(self.output_edit, output_browse)
@@ -976,12 +1036,23 @@ class ConvertTab(QWidget):
         form.addWidget(QLabel("Source:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
         form.addLayout(input_row, r, 1)
         r += 1
-        form.addWidget(QLabel("TTS Engine:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        form.addWidget(self.engine_combo, r, 1)
+        form.addWidget(QLabel("Narrator:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        form.addWidget(self.voice_picker, r, 1)
         r += 1
-        form.addWidget(QLabel("Voice:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        form.addWidget(self.voice_picker, r, 1)  # tall; label centers against it
-        r += 1
+        engine_options = self.voice_picker.filters_btn
+        engine_options.toggled.connect(self.engine_combo.setVisible)
+        self.engine_combo.setAccessibleName("TTS engine")
+        self.engine_combo.hide()
+        self.voice_picker.layout().addWidget(self.engine_combo, 3, 0, 1, 5)
+
+        def describe_engine():
+            mode = "Online · sends text to Microsoft" if self.current_engine() == "edge" else "Local"
+            engine_options.setText(f"Engine and voice filters · {mode}")
+
+        self.engine_combo.currentIndexChanged.connect(describe_engine)
+        describe_engine()
+        if start >= 0 and not self.engine_combo.model().item(start).isEnabled():
+            engine_options.setChecked(True)
         form.addWidget(QLabel("Speed:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
         form.addWidget(self.speed, r, 1)
         r += 1
@@ -993,7 +1064,18 @@ class ConvertTab(QWidget):
 
         # Advanced settings live in a modal dialog opened by the status-bar gear.
         self.settings = SettingsDialog(self)
+        self.settings.cache.setEnabled(cache_dir is not None)
+        self.settings.preset.currentIndexChanged.connect(
+            lambda: self.speed.set_value(preset_speed(self.settings.preset.currentData()))
+        )
+        self.settings.book_lexicon.clicked.connect(self._edit_book_lexicon)
+        self.settings.book_lexicon.setEnabled(False)
+        self.settings.global_lexicon.clicked.connect(self._edit_global_lexicon)
 
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary.hide()
         self.convert_btn = QPushButton("Create audiobook")
         self.convert_btn.setObjectName("primary")  # accent-styled primary action
         self.convert_btn.setDefault(True)
@@ -1002,7 +1084,115 @@ class ConvertTab(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
         layout.addLayout(form)
-        layout.addWidget(self.convert_btn)
+        layout.addWidget(self.summary)
+        layout.addStretch(1)
+        self._load_preferences()
+
+    def _book_dictionary(self) -> Path | None:
+        if self._cache_dir is None or self._source is None:
+            return None
+        key = hashlib.sha256(str(self._source.path.resolve()).encode()).hexdigest()
+        return self._cache_dir.parent / "pronunciations" / f"{key}.json"
+
+    def _edit_book_lexicon(self) -> None:
+        edited = edit_pronunciations(self.settings, self._lexicon, "Pronunciations for this book")
+        if edited is not None:
+            if path := self._book_dictionary():
+                try:
+                    if edited:
+                        write_private_json(path, edited)
+                    else:
+                        path.unlink(missing_ok=True)
+                except OSError as exc:
+                    QMessageBox.warning(self.settings, "Couldn’t save book pronunciations", str(exc))
+                    return
+            self._lexicon = edited
+
+    def _edit_global_lexicon(self) -> None:
+        try:
+            original = load_lexicon()
+            edited = edit_pronunciations(self.settings, original, "Pronunciations for all books")
+            if edited is not None:
+                write_private_json(global_lexicon_path(), edited)
+                self._review_stale = True
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self.settings, "Couldn't edit pronunciations", str(exc))
+
+    def reset_review(self) -> None:
+        self._reviewed = self._reviewed_for = None
+        self._review_stale = False
+        self.summary.hide()
+
+    def matches_review(self, params: dict) -> bool:
+        return self._reviewed is not None and not self._review_stale and params == self._reviewed_for
+
+    def remember_review(self, prepared, params: dict) -> None:
+        self._reviewed_for = params
+        self._reviewed = deepcopy(prepared)
+        self._review_stale = False
+        title = " · ".join(filter(None, (prepared.title, prepared.author)))
+        chapters = len(prepared.chapters)
+        minutes = round(prepared.duration_seconds(self.speed.value()) / 60)
+        info = f"{chapters} chapter{'s' if chapters != 1 else ''} · {prepared.word_count:,} words · ~{minutes} min"
+        self.summary.setText(f"{title}\n{info}" if title else info)
+        self.summary.show()
+
+    def confirm_reprepare(self) -> bool:
+        if self._reviewed is None:
+            return True
+        proceed = QMessageBox.question(
+            self, "Narration settings changed",
+            "Reprepare the narration with these settings? This discards your reviewed text and chapter selection.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if proceed == QMessageBox.StandardButton.Yes:
+            self.reset_review()
+            return True
+        return False
+
+    def _load_preferences(self) -> None:
+        if self._state is None:
+            return
+        engine = self._state.value("conversion/engine", "", type=str)
+        row = self.engine_combo.findData(engine)
+        if row >= 0 and self.engine_combo.model().item(row).isEnabled():
+            self.engine_combo.setCurrentIndex(row)
+        if voice := self._state.value(f"conversion/voices/{self.current_engine()}", "", type=str):
+            self.voice_picker.select_voice(voice)
+        row = self.settings.preset.findData(self._state.value("conversion/preset", "natural", type=str))
+        self.settings.preset.setCurrentIndex(max(0, row))
+        self.settings.cache.setChecked(self._state.value("conversion/cache", False, type=bool))
+        self.speed.set_value(self._state.value("conversion/speed", float(ec.DEFAULT_SPEED), type=float))
+        row = self.format_combo.findData(self._state.value("conversion/format", "", type=str))
+        if row >= 0:
+            self.format_combo.setCurrentIndex(row)
+
+    def save_preferences(self) -> None:
+        if self._state is None:
+            return
+        self._state.setValue("conversion/engine", self.current_engine())
+        self._state.setValue(f"conversion/voices/{self.current_engine()}", self.voice_picker.current_voice())
+        self._state.setValue("conversion/speed", self.speed.value())
+        self._state.setValue("conversion/format", self.current_format())
+        self._state.setValue("conversion/preset", self.settings.preset.currentData())
+        self._state.setValue("conversion/cache", self.settings.cache.isChecked())
+
+    @staticmethod
+    def _dropped_source(event) -> Path | None:
+        urls = event.mimeData().urls()
+        if len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+        path = Path(urls[0].toLocalFile())
+        return path if path.suffix.lower() in SUPPORTED_SUFFIXES and path.is_file() else None
+
+    def dragEnterEvent(self, event) -> None:
+        if self._dropped_source(event) is not None:
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        if path := self._dropped_source(event):
+            self._set_source(gs.SourceSelection.from_file(path))
+            event.acceptProposedAction()
 
     def open_settings(self) -> None:
         """Show the modal configuration dialog."""
@@ -1025,6 +1215,20 @@ class ConvertTab(QWidget):
     def _set_source(self, source: gs.SourceSelection) -> None:
         """Adopt a chosen source: describe it, and rename the output after it."""
         self._source = source
+        self._lexicon = {}
+        path = self._book_dictionary()
+        if path and path.exists():
+            try:
+                mapping = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(mapping, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in mapping.items()
+                ):
+                    raise ValueError("Invalid book pronunciation dictionary.")
+                self._lexicon = mapping
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Couldn’t load book pronunciations", str(exc))
+        self.settings.book_lexicon.setEnabled(True)
+        self.reset_review()
         self.input_edit.setText(source.display)
         # setText leaves the cursor at the end, which scrolls a long description so
         # only its tail is visible. The beginning is the useful part.
@@ -1034,15 +1238,14 @@ class ConvertTab(QWidget):
         self._autofill_output()
 
         # Fill metadata the source knows about, without overwriting anything typed.
-        if title := source.meta.get("title"):
-            if not self.settings.title_edit.text().strip():
-                self.settings.title_edit.setText(title)
-        if author := source.meta.get("author"):
-            if not self.settings.author_edit.text().strip():
-                self.settings.author_edit.setText(author)
-        if cover := source.meta.get("image_path"):
-            if not self.settings.cover_edit.text().strip():
-                self.settings.cover_edit.setText(str(cover))
+        for key, field in (
+            ("title", self.settings.title_edit), ("author", self.settings.author_edit),
+            ("image_path", self.settings.cover_edit),
+        ):
+            if not field.text().strip() or field.text() == self._suggested_meta.get(key):
+                value = str(source.meta.get(key) or "")
+                field.setText(value)
+                self._suggested_meta[key] = value
 
     def _pick_input(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select input file", "", SUPPORTED_INPUTS)
@@ -1071,6 +1274,9 @@ class ConvertTab(QWidget):
         except Exception:
             default_voice = None
         self.voice_picker.set_engine(engine_name, default_voice)
+        if self._state is not None:
+            if voice := self._state.value(f"conversion/voices/{engine_name}", "", type=str):
+                self.voice_picker.select_voice(voice)
 
     def _sync_output_suffix(self) -> None:
         """Keep the output path's extension in step with the chosen format."""
@@ -1111,8 +1317,10 @@ class ConvertTab(QWidget):
         """
         if self._source is None or self.output_edit.text().strip():
             return  # respect a path the user already chose
-        out_dir = Path(ec.OUTPUT_FOLDER) if ec.OUTPUT_FOLDER else self._source.path.parent
-        if self._source.kind != gs.FILE and not ec.OUTPUT_FOLDER:
+        preferred = self._state.value("conversion/output_dir", "", type=str) if self._state is not None else ""
+        directory = preferred or ec.OUTPUT_FOLDER
+        out_dir = Path(directory) if directory else self._source.path.parent
+        if self._source.kind != gs.FILE and not directory:
             # Don't drop an audiobook into a temp or cache directory.
             out_dir = Path.home() / "Audiobooks"
         self.output_edit.setText(str(out_dir / f"{self._source.name}.{self.current_format()}"))
@@ -1125,6 +1333,8 @@ class ConvertTab(QWidget):
         )
         if path:
             self.output_edit.setText(str(Path(path).with_suffix(f".{fmt}")))
+            if self._state is not None:
+                self._state.setValue("conversion/output_dir", str(Path(path).parent))
 
     def gather(self) -> dict:
         """Validate and collect parameters for ``core.file_to_audio``.
@@ -1132,20 +1342,13 @@ class ConvertTab(QWidget):
         Raises ``ValueError`` with a user-facing message on invalid input.
         Advanced options are read from the (modal) settings dialog.
         """
-        if self._source is None:
-            raise ValueError(
-                "Please choose a source first — a file, a Project Gutenberg book, or "
-                "a Deep Research topic."
-            )
-        file_path = str(self._source.path)
-        if not self._source.path.exists():
-            raise ValueError(f"The chosen source is no longer on disk:\n{file_path}")
-
+        prepare = self.preparation_params()
         output_path = self.output_edit.text().strip()
         if not output_path:
             raise ValueError("Please choose where to save the audiobook.")
+        output_path = str(Path(output_path).expanduser().with_suffix(f".{self.current_format()}"))
 
-        engine_name = self.current_engine()
+        engine_name = prepare["engine"]
         choice = next((c for c in self._engine_choices if c.name == engine_name), None)
         if choice is not None and not choice.available:
             raise ValueError(f"The {choice.label} engine needs setup first:\n\n{choice.reason}")
@@ -1165,6 +1368,28 @@ class ConvertTab(QWidget):
         elif meta.get("image_path") and not Path(meta["image_path"]).exists():
             meta.pop("image_path")  # a stale cached cover shouldn't fail the run
 
+        return dict(
+            **prepare,
+            output_path=output_path,
+            voice=self.voice_picker.current_voice(),
+            speed=self.speed.value(),
+            fmt=self.current_format(),
+            meta=meta,
+            save_text=s.save_text.isChecked(),
+            write_transcript=s.write_transcript.isChecked(),
+            resume=s.resume.isChecked(),
+            log_level=s.verbosity.currentData(),
+            cache_dir=str(self._cache_dir) if self._cache_dir is not None and s.cache.isChecked() else None,
+            prepared=deepcopy(self._reviewed) if self.matches_review(prepare) else None,
+        )
+
+    def preparation_params(self) -> dict:
+        if self._source is None:
+            raise ValueError("Please choose a source first — a file, a Project Gutenberg book, or a Deep Research topic.")
+        file_path = str(self._source.path)
+        if not self._source.path.exists():
+            raise ValueError(f"The chosen source is no longer on disk:\n{file_path}")
+        s = self.settings
         normalizer_name = s.normalizer.currentData()
         if reason := s._normalizer_reasons.get(normalizer_name):
             raise ValueError(f"Text normalization is not available:\n\n{reason}")
@@ -1178,18 +1403,11 @@ class ConvertTab(QWidget):
 
         return dict(
             file_path=file_path,
-            output_path=output_path,
-            voice=self.voice_picker.current_voice(),
-            speed=self.speed.value(),
-            engine=engine_name,
-            fmt=self.current_format(),
+            engine=self.current_engine(),
             normalizer=normalizer_name,
-            meta=meta,
-            save_text=s.save_text.isChecked(),
-            write_transcript=s.write_transcript.isChecked(),
-            resume=s.resume.isChecked(),
             parser_configs=parser_configs,
-            log_level=s.verbosity.currentData(),
+            preset=s.preset.currentData(),
+            lexicon=dict(self._lexicon),
         )
 
 
@@ -1197,19 +1415,24 @@ class ConvertTab(QWidget):
 # Main window
 # --------------------------------------------------------------------------- #
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, state: QSettings | None = None, queue_path: Path | None = None):
         super().__init__()
         self.setWindowTitle("echo — text to audio")
         self.resize(780, 600)
         self.setMinimumSize(600, 460)
         self._worker = None  # keep a reference so the QThread isn't GC'd mid-run
         self._last_output = None  # most recent generated file, for the play button
+        self._rendered = {}
+        self._state = state
+        self._queue_path = queue_path
+        self._closing = False
+        self._retry_current = False
+        self._queue_paused = False
         self.queue = ConversionQueue(self)
-        self.queue.changed.connect(self._sync_queue_button)
         # Results of the batch being drained, reported once when the queue empties.
         self._batch: list[tuple[ConversionJob, bool, str]] = []
 
-        self.convert_tab = ConvertTab()
+        self.convert_tab = ConvertTab(state=state, cache_dir=queue_path.parent / "narration-cache" if queue_path else None)
         # Wrap in a scroll area so a small window scrolls rather than compressing
         # the fields.
         convert_area = self._scrollable(self.convert_tab)
@@ -1223,6 +1446,8 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)  # only shown while a job is running
 
         self.status = QLabel("Ready")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         status_label = QLabel("Status:")
         status_label.setObjectName("sectionHeading")
 
@@ -1232,8 +1457,7 @@ class MainWindow(QMainWindow):
         sb.setContentsMargins(12, 6, 12, 6)
         sb.setSpacing(8)
         sb.addWidget(status_label)
-        sb.addWidget(self.status)
-        sb.addStretch(1)
+        sb.addWidget(self.status, 1)
         sb.addWidget(self.progress)
 
         # Play button: reopen/play the most recently generated audiobook.
@@ -1263,7 +1487,7 @@ class MainWindow(QMainWindow):
         self.queue_btn.setMinimumWidth(40)
         self.queue_btn.setCursor(Qt.PointingHandCursor)
         self.queue_btn.clicked.connect(self._show_queue)
-        self._sync_queue_button()
+        self.queue_btn.setAccessibleName("Conversion queue")
 
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
@@ -1272,7 +1496,7 @@ class MainWindow(QMainWindow):
         status_row.addWidget(self.play_btn)
         status_row.addWidget(self.gear)
 
-        # --- output (~4 lines, grows if the window is enlarged) ---
+        # --- activity log, hidden until requested ---
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(5000)
@@ -1288,16 +1512,46 @@ class MainWindow(QMainWindow):
         out_layout = QVBoxLayout(output_card)
         out_layout.setContentsMargins(12, 10, 12, 12)
         out_layout.setSpacing(6)
-        out_heading = QLabel("Output")
+        out_heading = QLabel("Activity")
         out_heading.setObjectName("sectionHeading")
         out_layout.addWidget(out_heading)
         out_layout.addWidget(self.log_view, 1)
+        output_card.hide()
+        activity_btn = QToolButton()
+        activity_btn.setText("Activity")
+        activity_btn.setCheckable(True)
+        activity_btn.setObjectName("disclosure")
+        activity_btn.toggled.connect(output_card.setVisible)
+        status_row.addWidget(activity_btn)
 
+        self.review_btn = QPushButton("Review narration…")
+        self.review_btn.clicked.connect(self._review)
+        self.compare_btn = QPushButton("Compare voices…")
+        self.compare_btn.clicked.connect(self._compare)
+        self.start_queue_btn = QPushButton("Start queue")
+        self.start_queue_btn.clicked.connect(self._start_waiting)
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.clicked.connect(self._pause_conversion)
+        self.pause_btn.hide()
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setToolTip("Stop this conversion. Completed chunks can be reused when you retry.")
+        self.cancel_btn.clicked.connect(self._cancel_conversion)
+        self.cancel_btn.hide()
+
+        actions = QHBoxLayout()
+        actions.addWidget(self.review_btn)
+        actions.addWidget(self.compare_btn)
+        actions.addStretch()
+        actions.addWidget(self.start_queue_btn)
+        actions.addWidget(self.pause_btn)
+        actions.addWidget(self.cancel_btn)
         central = QWidget()
         outer = QVBoxLayout(central)
         outer.setContentsMargins(16, 16, 16, 16)
         outer.setSpacing(10)
         outer.addWidget(convert_area, 0)  # hugs its content (no filler gap)
+        outer.addLayout(actions)
+        outer.addWidget(self.convert_tab.convert_btn)
         outer.addLayout(status_row)
         outer.addWidget(output_card, 1)  # takes the slack; grows with the window
         self.setCentralWidget(central)
@@ -1307,6 +1561,18 @@ class MainWindow(QMainWindow):
         self.convert_tab.voice_picker.preview_btn.clicked.connect(
             lambda: self._preview(self.convert_tab.voice_picker, self.convert_tab.speed)
         )
+        if self._queue_path is not None:
+            try:
+                self.queue.restore(self._queue_path)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self.status.setText("Couldn't restore the saved conversion queue.")
+                self._append_log(str(exc))
+            if len(self.queue):
+                self._queue_paused = True
+                self.status.setText("Queued conversions restored.")
+        self.queue.changed.connect(self._sync_queue_button)
+        self.queue.changed.connect(self._persist_queue)
+        self._sync_queue_button()
 
     # -- helpers ----------------------------------------------------------- #
     @staticmethod
@@ -1321,10 +1587,33 @@ class MainWindow(QMainWindow):
     def _append_log(self, line: str) -> None:
         self.log_view.appendPlainText(line)
 
-    def _on_progress(self, pct: int) -> None:
-        if self.progress.maximum() == 0:  # was in "busy" mode
+    def _on_progress(self, event) -> None:
+        if self.queue.current is None:
+            return
+        control = self._worker.control
+        if control.cancelled or control.paused:
+            return
+        if event.stage == "synthesis":
+            done = round(100 * event.completed_chars / max(1, event.total_chars))
             self.progress.setRange(0, 100)
-        self.progress.setValue(pct)
+            self.progress.setValue(done)
+            chapter = (
+                f"Chapter {event.chapter_index} of {event.chapter_count}"
+                if event.chapter_index is not None else "Narrating"
+            )
+            eta = ""
+            if event.eta_seconds is not None:
+                eta = f" · ~{round(event.eta_seconds / 60)} min left" if event.eta_seconds >= 60 else " · <1 min left"
+            seconds = event.audio_ms // 1000
+            audio = f" · {seconds // 60}:{seconds % 60:02d} audio" if seconds else ""
+            self.status.setText(f"{chapter}{audio}{eta}")
+        elif event.stage in ("preparation", "assembly", "metadata"):
+            self.progress.setRange(0, 0)
+            self.status.setText({
+                "preparation": "Preparing narration…",
+                "assembly": "Assembling audiobook…",
+                "metadata": "Saving audiobook details…",
+            }[event.stage])
 
     def _busy(self, running: bool, status: str = "") -> None:
         """Toggle UI enabled state and show the progress bar only while running.
@@ -1333,6 +1622,10 @@ class MainWindow(QMainWindow):
         it queues the next one.
         """
         self.convert_tab.voice_picker.preview_btn.setEnabled(not running)
+        self.review_btn.setEnabled(not running)
+        self.compare_btn.setEnabled(not running)
+        self.pause_btn.setVisible(running and self.queue.current is not None)
+        self.cancel_btn.setVisible(running and self.queue.current is not None)
         self.progress.setVisible(running)
         if running:
             self.progress.setRange(0, 0)  # indeterminate until first % arrives
@@ -1344,7 +1637,7 @@ class MainWindow(QMainWindow):
         self._worker = worker
         worker.message.connect(self._append_log)
         worker.progress.connect(self._on_progress)
-        worker.succeeded.connect(self._on_success)
+        worker.succeeded.connect(lambda _: self.status.setText("Voice sample opened."))
         worker.failed.connect(self._on_failure)
         worker.finished.connect(self._on_worker_finished)
         self.log_view.clear()
@@ -1358,18 +1651,13 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, "No file", "No generated audio file to play yet.")
 
-    def _on_success(self, path: str) -> None:
-        self._busy(False, f"Done → {path}")
-        self._last_output = path
-        self.play_btn.setEnabled(True)
-        self._show_created(path)
-
     def _show_created(self, path: str) -> None:
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Information)
         box.setWindowTitle("Success")
         box.setText("Audio file created:")
-        box.setInformativeText(path)
+        notes = self._rendered.get(path, "")
+        box.setInformativeText(f"{path}\n\n{notes}" if notes else path)
         open_btn = box.addButton("Open file", QMessageBox.AcceptRole)
         box.addButton("Close", QMessageBox.RejectRole)
         box.exec()
@@ -1387,12 +1675,55 @@ class MainWindow(QMainWindow):
         self.queue_btn.setText(f"≡ {waiting}" if waiting else "≡")
         noun = f"{waiting} waiting" if waiting else "empty"
         self.queue_btn.setToolTip(f"Conversion queue — {noun}")
+        self.start_queue_btn.setVisible(self._queue_paused and waiting > 0)
+
+    def _persist_queue(self) -> None:
+        if self._queue_path is not None:
+            try:
+                self.queue.save(self._queue_path)
+            except OSError as exc:
+                self._append_log(f"Couldn't save the conversion queue: {exc}")
+                self.status.setText("Couldn't save the conversion queue.")
+
+    def _start_waiting(self) -> None:
+        self._queue_paused = False
+        self._sync_queue_button()
+        self._maybe_start_next()
+
+    def _pause_conversion(self) -> None:
+        control = self._worker.control
+        if control.paused:
+            control.resume()
+            self.pause_btn.setText("Pause")
+            self.status.setText("Resuming…")
+        else:
+            control.pause()
+            self.pause_btn.setText("Resume")
+            self.status.setText("Pausing after current work finishes…")
+
+    def _cancel_conversion(self) -> None:
+        self._worker.cancel()
+        self.pause_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(False)
+        self.status.setText("Cancelling…")
+
+    def _confirm_warnings(self, warnings: list[str]) -> None:
+        worker = self._worker
+        if self._closing or worker.control.cancelled:
+            worker.answer_warnings(False)
+            return
+        answer = QMessageBox.warning(
+            self, "Review extraction warnings",
+            "\n\n".join(warnings) + "\n\nCreate the audiobook with the available text?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        worker.answer_warnings(answer == QMessageBox.StandardButton.Yes)
 
     def _show_queue(self) -> None:
         QueueDialog(self.queue, self).exec()
 
     def _maybe_start_next(self) -> None:
-        if self._worker is not None:
+        if self._worker is not None or self._queue_paused or self._closing:
             return
         job = self.queue.pop_next()
         if job is not None:
@@ -1405,38 +1736,81 @@ class MainWindow(QMainWindow):
         worker.progress.connect(self._on_progress)
         worker.succeeded.connect(self._on_job_success)
         worker.failed.connect(self._on_job_failure)
+        worker.cancelled.connect(self._on_job_cancelled)
+        worker.warnings.connect(self._confirm_warnings)
+        worker.rendered.connect(self._on_job_rendered)
         worker.finished.connect(self._on_worker_finished)
         if self._batch:
             self._append_log(f"— {job.name} —")
         else:
             self.log_view.clear()  # first job of a fresh batch
         self.status.setText(f"Converting {job.name}…")
+        self.pause_btn.setText("Pause")
+        self.pause_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(True)
         self._busy(True)
         worker.start()
 
     def _on_job_success(self, path: str) -> None:
+        self._retry_current = False
         self._batch.append((self.queue.current, True, path))
         self._last_output = path
         self.play_btn.setEnabled(True)
         self.status.setText(f"Done → {path}")
+
+    def _on_job_rendered(self, result) -> None:
+        files = [result.text_path, result.speech.transcript]
+        lines = [f"Also saved {file.name}" for file in files if file is not None]
+        lines.extend(result.warnings)
+        self._rendered[str(result.path)] = "\n".join(lines)
 
     def _on_job_failure(self, message: str) -> None:
         job = self.queue.current
         self._batch.append((job, False, message))
         self.status.setText(f"Failed: {job.name}" if job else "Failed.")
 
+    def _on_job_cancelled(self) -> None:
+        kept = self.queue.current and self.queue.current.params.get("resume")
+        self.status.setText("Cancelled. Completed chunks were kept." if kept else "Conversion cancelled.")
+
     def _on_worker_finished(self) -> None:
         """One worker ended (conversion or preview): advance the queue."""
         self._worker = None
         if self.queue.current is not None:
-            self.queue.finish_current()
-        job = self.queue.pop_next()
-        if job is not None:
-            self._start_conversion(job)
+            if self._retry_current:
+                self.queue.defer_current()
+                self._retry_current = False
+            else:
+                self.queue.finish_current()
+        if self._closing:
+            QTimer.singleShot(0, self.close)
             return
+        self._maybe_start_next()
+        if self._worker is not None:
+            return
+        self._busy(False)
         if self._batch:
-            self._busy(False)
             self._finish_batch()
+
+    def closeEvent(self, event) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            event.ignore()
+            if self._closing:
+                return
+            if self.queue.current is not None:
+                answer = QMessageBox.question(
+                    self, "Conversion running",
+                    "Stop the current conversion and quit? You can restart it from the saved queue.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                self._retry_current = True
+                self._cancel_conversion()
+            self._closing = True
+            return
+        self.convert_tab.save_preferences()
+        super().closeEvent(event)
 
     def _finish_batch(self) -> None:
         """Report the drained queue: one dialog for the batch, not one per book."""
@@ -1447,11 +1821,13 @@ class MainWindow(QMainWindow):
                 self._show_created(payload)
             else:
                 QMessageBox.critical(self, "Error", payload)
+            self._rendered.clear()
             return
 
         failures = [r for r in results if not r[1]]
         lines = [
-            f"✓ {job.name} → {payload}" if ok else f"✗ {job.name}: {payload}"
+            (f"✓ {job.name} → {payload}\n{self._rendered.get(payload, '')}").rstrip()
+            if ok else f"✗ {job.name}: {payload}"
             for job, ok, payload in results
         ]
         self.status.setText(f"Queue finished — {len(results) - len(failures)} of {len(results)} succeeded.")
@@ -1461,6 +1837,7 @@ class MainWindow(QMainWindow):
         box.setText(f"{len(results) - len(failures)} of {len(results)} audiobooks created.")
         box.setInformativeText("\n".join(lines))
         box.exec()
+        self._rendered.clear()
 
     # -- actions ----------------------------------------------------------- #
     def _on_convert(self) -> None:
@@ -1477,10 +1854,81 @@ class MainWindow(QMainWindow):
                 "Change the output file to queue this again.",
             )
             return
+        if params["prepared"] is None and not self.convert_tab.confirm_reprepare():
+            return
         job = ConversionJob(name=self.convert_tab.source_name(), params=params)
+        self.convert_tab.save_preferences()
         self.queue.add(job)
         if self._worker is not None:
             self._append_log(f"Queued: {job.name} ({len(self.queue)} waiting)")
+        self._maybe_start_next()
+
+    def _review(self) -> None:
+        self._with_prepared(self._show_narration_review)
+
+    def _show_narration_review(self, prepared, params: dict) -> None:
+        dialog = NarrationReview(prepared, self.convert_tab.speed.value(), self._compare_text, self)
+        if dialog.exec() == QDialog.Accepted:
+            self.convert_tab.remember_review(dialog.prepared, params)
+
+    def _compare(self) -> None:
+        if self.convert_tab._source is not None:
+            self._with_prepared(lambda prepared, _: self._compare_text(prepared.chapters[0].text), audition=True)
+        else:
+            self._compare_text("")
+
+    def _compare_text(self, text: str) -> None:
+        tab = self.convert_tab
+        dialog = VoiceComparison(
+            tab.current_engine(), tab.voice_picker.current_voice(), tab.speed.value(), text, self._state, self
+        )
+        if dialog.exec() == QDialog.Accepted:
+            tab.voice_picker.select_voice(dialog.voice)
+            tab.save_preferences()
+
+    def _with_prepared(self, ready, *, audition: bool = False) -> None:
+        tab = self.convert_tab
+        if self._worker is not None:
+            return
+        try:
+            params = tab.preparation_params()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Couldn't prepare narration", str(exc))
+            return
+        if tab.matches_review(params):
+            ready(deepcopy(tab._reviewed), params)
+            return
+        if not audition and not tab.confirm_reprepare():
+            return
+        if audition:
+            # Normalized narration can be reviewed explicitly. Auditioning a
+            # first passage should not make a remote request for the whole book.
+            params["normalizer"] = "off"
+            params["chapters"] = "1"
+        self._preparation = ready, params
+        worker = self._worker = PreparationWorker(**params)
+        worker.finished.connect(self._on_preparation_finished)
+        tab.setEnabled(False)
+        self.convert_tab.convert_btn.setEnabled(False)
+        self.gear.setEnabled(False)
+        self._busy(True, "Preparing narration…")
+        worker.start()
+
+    def _on_preparation_finished(self) -> None:
+        worker, self._worker = self._worker, None
+        ready, params = self._preparation
+        worker.deleteLater()
+        self.convert_tab.setEnabled(True)
+        self.convert_tab.convert_btn.setEnabled(True)
+        self.gear.setEnabled(True)
+        self._busy(False, "Ready")
+        if self._closing:
+            QTimer.singleShot(0, self.close)
+            return
+        if worker.result is not None:
+            ready(worker.result, params)
+        else:
+            QMessageBox.warning(self, "Couldn't prepare narration", worker.error)
         self._maybe_start_next()
 
     def _preview(self, picker: VoicePicker, speed: SpeedControl) -> None:
@@ -1489,7 +1937,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No voice", "Please select a voice to preview.")
             return
         engine = self.convert_tab.current_engine()
-        self._start(PreviewWorker(voice, speed.value(), engine=engine), f"Previewing {voice}…")
+        rate = speed.value()
+
+        def play(text=None):
+            self._start(PreviewWorker(voice, rate, engine=engine, text=text), f"Previewing {voice}…")
+
+        if self.convert_tab._source is not None:
+            self._with_prepared(lambda prepared, _: play(excerpt(prepared.chapters[0].text)), audition=True)
+        else:
+            play()
 
 
 def main() -> int:
@@ -1508,11 +1964,16 @@ def main() -> int:
             "`brew install ffmpeg`."
         )
 
-    window = MainWindow()
+    data = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+    window = MainWindow(state=QSettings("echo", "echo"), queue_path=data / "queue.json")
     window.show()
     try:
         return app.exec()
     finally:
+        if window._worker is not None and window._worker.isRunning():
+            if isinstance(window._worker, ConversionWorker):
+                window._worker.cancel()
+            window._worker.wait()
         # Destroy the widget tree while QApplication is still alive, not during
         # PySide's interpreter shutdown when shared tool buttons may outlive it.
         window.deleteLater()

@@ -21,6 +21,7 @@ import re
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from statistics import median
 from typing import Protocol
 
@@ -34,7 +35,11 @@ log = logging.getLogger(__name__)
 #: A digit or two immediately after sentence punctuation is a footnote marker,
 #: not part of the sentence. Deliberately narrow so "4.56" survives.
 FOOTNOTE_REF = re.compile(r"([^\d][;,.?!)])\d{1,2}(\s)")
-_PAGE_NUMBER_ONLY = re.compile(r"^[\s\divxlcIVXLC.\-—–]+$")
+_PAGE_NUMBER_ONLY = re.compile(
+    r"^[\s.\-—–]*(?:\d{1,5}|(?=[ivxlcdm])m{0,3}(?:cm|cd|d?c{0,3})"
+    r"(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))[\s.\-—–]*$",
+    re.IGNORECASE,
+)
 _MULTI_SPACE = re.compile(r"[ \t]{2,}")
 #: A section must also be under this fraction of the document's typical section
 #: length to count as a stub rather than a genuinely short chapter.
@@ -44,6 +49,38 @@ _STUB_FRACTION = 0.2
 _PROBE_TIMEOUT = 2.0
 _ELLIPSIS = re.compile(r"\.{3,}|(?:\.\s){2,}\.")
 _DASH_RUN = re.compile(r"\s*(?:—|–|--+)\s*")
+_NUMERIC_RANGE = re.compile(r"(?<=\d)[ \t]*[–—][ \t]*(?=[+−-]?\d)")
+_DECIMAL = r"\d+(?:,\d{3})*(?:\.\d+)?"
+_CURRENCY = re.compile(r"(?<!\w)([$€£])(\d+(?:,\d{3})*)(?:\.(\d{2}))?(?![\d.,]\d|\d)")
+_UNITS = {"kg": "kilogram", "km": "kilometer", "cm": "centimeter", "mm": "millimeter", "mg": "milligram", "ml": "milliliter"}
+
+
+def _technical_notation(text: str) -> str:
+    """Expand recognizable English technical notation while leaving digits intact."""
+    currency = {"$": ("dollar", "cent"), "€": ("euro", "cent"), "£": ("pound", "penny")}
+
+    def amount(match: re.Match) -> str:
+        symbol, major, minor = match.groups()
+        major_unit, minor_unit = currency[symbol]
+        major_part = f"{major} {major_unit}{'' if int(major.replace(',', '')) == 1 else 's'}"
+        if minor is None or int(minor) == 0:
+            return major_part
+        suffix = "" if int(minor) == 1 else "s"
+        minor_part = "pence" if minor_unit == "penny" and suffix else minor_unit + suffix
+        return f"{major_part} and {int(minor)} {minor_part}"
+
+    text = _CURRENCY.sub(amount, text)
+    text = re.sub(r"(?<=\d)[ \t]*%", " percent", text)
+    text = re.sub(r"\bFig\.\s*(?=\d)", "Figure ", text)
+    text = re.sub(r"§[ \t]*(?=\d)", "section ", text)
+    text = re.sub(r"(?<=\d)[ \t]*×[ \t]*(?=\d)", " times ", text)
+    text = re.sub(r"\b(1[0-2]|0?[1-9]):([0-5]\d)\s*([AP])\.?M\b", r"\1:\2 \3 M", text)
+    unit_pattern = rf"\b({_DECIMAL})[ \t]*({'|'.join(_UNITS)})\b"
+    return re.sub(
+        unit_pattern,
+        lambda m: f"{m[1]} {_UNITS[m[2]]}{'' if m[1] in ('1', '1.0') else 's'}",
+        text,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -55,16 +92,17 @@ def strip_footnote_refs(text: str) -> str:
     return FOOTNOTE_REF.sub(lambda m: m.group(1) + m.group(2), text)
 
 
-def normalize_for_speech(text: str) -> str:
+def normalize_for_speech(text: str, *, technical: bool = False) -> str:
     """Deterministic fixes that make text read better aloud."""
     text = strip_footnote_refs(text)
     text = _ELLIPSIS.sub("…", text)
+    text = _NUMERIC_RANGE.sub(" to ", text)
     # A dash run is a spoken pause; a comma gives engines the prosody for it.
     text = _DASH_RUN.sub(", ", text)
     text = text.replace("­", "").replace("\xa0", " ")
     text = text.replace("“", '"').replace("”", '"').replace("’", "'").replace("‘", "'")
     text = _MULTI_SPACE.sub(" ", text)
-    return text.strip()
+    return (_technical_notation(text) if technical else text).strip()
 
 
 def mark_page_artifacts(doc: Document) -> int:
@@ -85,25 +123,26 @@ def mark_page_artifacts(doc: Document) -> int:
 
     edge_positions: Counter[tuple[str, str]] = Counter()
     for blocks in by_page.values():
-        if not blocks:
+        if len(blocks) < 2:
             continue
         for where, block in (("head", blocks[0]), ("foot", blocks[-1])):
             key = block.text.strip()[:120]
-            if key and len(key) < 120:
+            if key and len(key) < 120 and not key.endswith((".", "!", "?", '"')):
                 edge_positions[(where, key)] += 1
 
     threshold = max(3, len(by_page) // 4)
-    recurring = {key for (_where, key), count in edge_positions.items() if count >= threshold}
+    recurring = {edge for edge, count in edge_positions.items() if count >= threshold}
 
     marked = 0
     for blocks in by_page.values():
-        if not blocks:
+        # A page with one block has no distinguishable running furniture.
+        if len(blocks) < 2:
             continue
-        for block in {id(blocks[0]): blocks[0], id(blocks[-1]): blocks[-1]}.values():
+        for where, block in (("head", blocks[0]), ("foot", blocks[-1])):
             stripped = block.text.strip()
             if block.kind == BlockKind.PAGE_ARTIFACT:
                 continue
-            if stripped[:120] in recurring or _PAGE_NUMBER_ONLY.match(stripped):
+            if (where, stripped[:120]) in recurring or _PAGE_NUMBER_ONLY.match(stripped):
                 block.kind = BlockKind.PAGE_ARTIFACT
                 marked += 1
 
@@ -112,13 +151,20 @@ def mark_page_artifacts(doc: Document) -> int:
     return marked
 
 
-def apply_rules(doc: Document) -> Document:
+def apply_rules(doc: Document, *, technical: bool = False) -> Document:
     """Run the deterministic pass over a Document, in place."""
     mark_page_artifacts(doc)
+    counts = Counter()
     for block in doc.blocks:
         if block.is_spoken:
-            block.text = normalize_for_speech(block.text)
+            original = block.text
+            counts["footnote_references"] += len(FOOTNOTE_REF.findall(original))
+            counts["numeric_ranges"] += len(_NUMERIC_RANGE.findall(original))
+            block.text = normalize_for_speech(original, technical=technical)
+            counts["changed_blocks"] += block.text != original
     doc.blocks = [b for b in doc.blocks if b.kind != BlockKind.PAGE_ARTIFACT or b.text.strip()]
+    doc.provenance["normalization_counts"] = dict(counts)
+    doc.provenance["excluded_blocks"] = dict(Counter(str(b.kind.value) for b in doc.blocks if not b.is_spoken))
     return doc
 
 
@@ -151,6 +197,82 @@ _REFUSAL_HINTS = (
     "here's the rewritten",
     "sure,",
 )
+
+_SMALL_NUMBERS = (
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+    "fifteen sixteen seventeen eighteen nineteen"
+).split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+_SCALES = ((10**12, "trillion"), (10**9, "billion"), (10**6, "million"), (1000, "thousand"), (100, "hundred"))
+_NUMBER_WORDS = {*_SMALL_NUMBERS, *_TENS, *(name for _, name in _SCALES)}
+_WORDS = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*|\d+", re.UNICODE)
+_TITLES = {"dr": "doctor", "mr": "mister", "mrs": "missus", "prof": "professor", "fig": "figure"}
+_NEGATIVE = re.compile(r"(?<![\w.])[-−][ \t]*(?=\d)")
+_NEGATIONS = {"no", "not", "never", "neither", "nor", "without"}
+
+
+def _cardinal(n: int) -> str:
+    if n < 20:
+        return _SMALL_NUMBERS[n]
+    if n < 100:
+        tens, ones = divmod(n, 10)
+        return _TENS[tens - 2] + (f" {_SMALL_NUMBERS[ones]}" if ones else "")
+    for size, name in _SCALES:
+        if n >= size:
+            leading, trailing = divmod(n, size)
+            return f"{_cardinal(leading)} {name}" + (f" {_cardinal(trailing)}" if trailing else "")
+    raise ValueError("Expected a nonnegative cardinal number")
+
+
+def _expanded_digits(match: re.Match) -> str:
+    number = match.group().replace(",", "")
+    whole, _, fraction = number.partition(".")
+    if len(whole) > 15 or whole.startswith("0") and len(whole) > 1:
+        # IDs and zero-padded values must keep their digit sequence.
+        words = " ".join(_SMALL_NUMBERS[int(digit)] for digit in whole)
+    else:
+        words = _cardinal(int(whole))
+    if fraction:
+        words += " point " + " ".join(_SMALL_NUMBERS[int(digit)] for digit in fraction)
+    return f" {words} "
+
+
+def _fidelity_tokens(text: str) -> list[str]:
+    text = _technical_notation(text)
+    text = _NEGATIVE.sub("minus ", text)
+    text = re.sub(_DECIMAL, _expanded_digits, text)
+    text = re.sub(r"\b[A-Z](?:[ .]+[A-Z]){1,}\b", lambda m: re.sub(r"[ .]", "", m[0]), text)
+    return [_TITLES.get(word, word) for word in _WORDS.findall(text.casefold().replace("’", "'"))]
+
+
+def _number_tokens(tokens: list[str]) -> list[str]:
+    return [
+        "minus" if word == "negative" else word for i, word in enumerate(tokens)
+        if word in _NUMBER_WORDS
+        or (word in {"minus", "negative"} and i + 1 < len(tokens) and tokens[i + 1] in _NUMBER_WORDS)
+        or (word == "point" and i and i + 1 < len(tokens)
+            and tokens[i - 1] in _NUMBER_WORDS and tokens[i + 1] in _NUMBER_WORDS)
+    ]
+
+
+def _fidelity_issue(original: str, expanded: str) -> str | None:
+    before, after = _fidelity_tokens(original), _fidelity_tokens(expanded)
+    if _number_tokens(before) != _number_tokens(after):
+        return "number sequence changed"
+    if [word for word in before if word in _NEGATIONS] != [word for word in after if word in _NEGATIONS]:
+        return "negation changed"
+    wanted = Counter(word.casefold() for word in _WORDS.findall(original)
+                     if word.istitle() and len(word) >= 3 and word.casefold() not in _TITLES)
+    if wanted - Counter(after):
+        return "capitalized term missing"
+    if len(re.split(r"\n\s*\n", expanded)) != len(re.split(r"\n\s*\n", original)):
+        return "paragraph structure changed"
+    matcher = SequenceMatcher(a=before, b=after, autojunk=False)
+    if matcher.ratio() < 0.88 or any(
+        max(i2 - i1, j2 - j1) >= 6 for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"
+    ):
+        return "word sequence changed substantially"
+    return None
 
 
 class NormalizerUnavailable(RuntimeError):
@@ -247,6 +369,8 @@ class _GuardedNormalizer(_BaseNormalizer):
         drift = abs(len(out) - len(text)) / max(1, len(text))
         if drift > self.tolerance:
             return self._reject(f"length drifted {drift:.0%} (limit {self.tolerance:.0%})", text)
+        if reason := _fidelity_issue(text, out):
+            return self._reject(reason, text)
 
         self.accepted += 1
         return out
@@ -480,6 +604,8 @@ def build_script(
     chapter_level: int = None,
     normalizer: Normalizer = None,
     min_chapter_chars: int = None,
+    *,
+    preserve_paragraphs: bool = False,
 ) -> Script:
     """Group a Document into chapters, then into engine-sized utterances."""
     chunk_size = chunk_size or ec.CHUNK_SIZE
@@ -514,6 +640,8 @@ def build_script(
     sections = _coalesce_small_sections(sections, min_chapter_chars)
 
     chapters: list[ScriptChapter] = []
+    spoken_headings = {f"{block.text}." for block in doc.spoken() if block.kind == BlockKind.HEADING}
+    initial_rejections = getattr(normalizer, "rejected", 0)
     for i, (title, prelude, runs) in enumerate(sections):
         body = "\n\n".join(r for r in runs if r.strip())
         if not body.strip() and not prelude and title and _NAVIGATION_HEADINGS.match(title):
@@ -529,8 +657,18 @@ def build_script(
         text = "\n\n".join(p for p in parts if p.strip())
         if not text.strip():
             continue
-        pieces = [normalizer.normalize(c) for c in split_text(text, chunk_size)]
-        utterances = [Utterance(text=p) for p in pieces if p.strip()]
+        utterances = []
+        paragraphs = text.split("\n\n") if preserve_paragraphs else [text]
+        for paragraph in paragraphs:
+            section = []
+            for piece in split_text(paragraph, chunk_size):
+                normalized = normalizer.normalize(piece)
+                # A rewrite can grow even when accepted by the fidelity and
+                # length checks. Reapply the engine limit to the actual input.
+                section.extend(Utterance(text=p) for p in split_text(normalized, chunk_size))
+            if preserve_paragraphs and section:
+                section[-1].pause_after_ms = 800 if paragraph in spoken_headings else 250
+            utterances.extend(section)
         if utterances:
             chapters.append(ScriptChapter(title=_chapter_title(i, title, doc.title), utterances=utterances))
 
@@ -538,6 +676,11 @@ def build_script(
         raise ValueError("Nothing to narrate: the document produced no spoken text")
 
     script = Script(chapters=chapters, title=doc.title, author=doc.author)
+    rejected = getattr(normalizer, "rejected", 0) - initial_rejections
+    if rejected:
+        doc.provenance.setdefault("warnings", []).append(
+            f"LLM normalization was rejected for {rejected} excerpt(s). Kept the rules-cleaned narration."
+        )
     log.info(
         f"Script: {len(script.chapters)} chapter(s), {len(script.utterances())} utterance(s), "
         f"{script.char_count:,} characters"

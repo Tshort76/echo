@@ -86,7 +86,8 @@ flowchart TB
 
 | Module | What it does |
 |---|---|
-| `echo_app/core.py` | resolves the engine and voice from `.env` defaults, extracts, applies the rules pass, builds the Script, then calls `speak_script` with the app's bitrate, retries and resume folder |
+| `echo_app/core.py` | `prepare_document` extracts chapters and cleans selected text. `render_audiobook` renders the edited book and returns audio, sidecars, warnings and stage timings. `file_to_audio` remains a path-returning wrapper. |
+| `echo_app/narration.py` | owns editable chapters, pronunciation rules and presets. It splits edited text to the selected engine’s limit and sets playback pauses. |
 | `echo_app/extractors/__init__.py` | checks the file exists, dispatches on suffix, escalates a sparse PDF to Docling, refuses a file with no spoken text, and fills in the title from the filename |
 | `echo_app/extractors/pdfs.py` | reads the page range, uses `pymupdf4llm` markdown when installed and PyMuPDF text otherwise, and runs Tesseract OCR on pages with no text layer |
 | `echo_app/extractors/misc.py` | walks the EPUB spine in reading order and maps HTML tags to block kinds |
@@ -132,15 +133,15 @@ flowchart TB
 
 | Component | Defined at |
 |---|---|
-| Main window: queue button, progress, log panel, preview | `MainWindow`, `gui/app.py:1196` |
-| Convert tab: source, engine, voice, speed, format, output | `ConvertTab`, `gui/app.py:889` |
-| Source dialogs | `GutenbergDialog` `gui/app.py:449`, `ResearchDialog` `gui/app.py:631`, `QueueDialog` `gui/app.py:786`, `SettingsDialog` `gui/app.py:253` |
-| Queue model | `ConversionQueue`, `gui/jobs.py:41` |
+| Main window: queue button, progress, log panel, preview | `MainWindow`, `gui/app.py` |
+| Convert tab: source, engine, voice, speed, format, output | `ConvertTab`, `gui/app.py` |
+| Source dialogs | `GutenbergDialog` `gui/app.py`, `ResearchDialog` `gui/app.py`, `QueueDialog` `gui/app.py`, `SettingsDialog` `gui/app.py` |
+| Queue model | `ConversionQueue`, `gui/jobs.py` |
 | Worker threads | `ConversionWorker`, `PreviewWorker`, `GutenbergSearchWorker`, `GutenbergDownloadWorker`, `ResearchWorker` in `gui/workers.py` |
 
-**Every blocking call runs on a worker thread, and the progress bar is read from the log.** A worker attaches a temporary handler to the `echo` and `echo_app` loggers, forwards each line to the log panel, and parses `Progress Report: NN%` into the bar (`gui/workers.py:25`). That exact string is a contract between `echo/audio/tts.py` and the GUI.
+**Progress and control.** Workers forward `SpeechProgress` events to Qt, including chapter, characters, elapsed time, generated duration, estimated time remaining and stage. The log feeds Activity only. `SpeechControl` checks pause and cancellation between utterances and before publishing output. Completed audio and its timings are staged together for resume. The optional persistent cache in `echo/audio/chunk_cache.py` uses engine identity, voice, synthesis speed and text as its key.
 
-**Conversions run one at a time on purpose.** Within a book the synthesizer already uses the engine's full concurrency, so two books at once would double the connections to the same service without finishing sooner. The queue refuses a second job that writes to the same output file.
+**Queue and batch.** The desktop runs one job at a time, with pending and active jobs saved locally. The review and voice dialogs live in `gui/narration.py`. The folder CLI prepares one document ahead and releases the next synthesis at the assembly event, keeping at most two conversions in flight and one synthesizing.
 
 **The dropdowns come from the registries.** The engine and normalizer menus are built from `available_engines()` and `available_normalizers()`, so a choice that needs setup appears greyed out with the reason in its tooltip.
 

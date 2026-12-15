@@ -73,6 +73,27 @@ class TestPlainText:
 
 
 class TestEpub:
+    def test_mixed_html_preserves_reading_order_and_omits_footnotes(self, tmp_path):
+        from ebooklib import epub
+
+        book = epub.EpubBook()
+        book.set_identifier("mixed-layout-regression")
+        book.set_title("Mixed layout")
+        chapter = epub.EpubHtml(title="One", file_name="one.xhtml")
+        chapter.content = '''<h1>Chapter One</h1><div>First sentence.</div>
+            <p>Second <em>sentence</em>.<a epub:type="noteref" href="#note">1</a></p>
+            <blockquote><p>A quotation.</p><table><tr><td>Ignored table.</td></tr></table></blockquote>
+            <aside id="note" epub:type="footnote">Ignored note.</aside><div>Last sentence.</div>'''
+        book.add_item(chapter)
+        book.add_item(epub.EpubNcx())
+        book.spine = [chapter]
+        path = tmp_path / "mixed.epub"
+        epub.write_epub(str(path), book, {"epub3_pages": False})
+
+        assert extract(path).as_text().split("\n\n") == [
+            "Chapter One", "First sentence.", "Second sentence.", "A quotation.", "Last sentence.",
+        ]
+
     def test_metadata_and_reading_order(self, demo_data):
         doc = core.extract_document(demo_data / "critique_pure_reason-kant.epub")
         assert doc.title == "The Critique of Pure Reason"
@@ -94,6 +115,151 @@ class TestEpub:
 
 
 class TestPdf:
+    def test_plain_pdf_cleanup_keeps_unicode_and_explicit_compounds(self):
+        from echo_app.extractors.pdfs import _clean_up_text
+
+        assert _clean_up_text("Décembre — 12–15. A three-\nyear old café co\xad\noperated.") == (
+            "Décembre — 12–15. A three-year old café cooperated."
+        )
+
+    @staticmethod
+    def _create_mixed_pdf(path):
+        import pymupdf
+
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((50, 75), "First digital page.")
+            doc.new_page()
+            doc.new_page()
+            doc.new_page().insert_text((50, 75), "Last digital page.")
+            doc.save(path)
+
+    def test_missing_ocr_reports_all_affected_pages(self, tmp_path, monkeypatch, caplog):
+        from echo_app.extractors import pdfs
+
+        path = tmp_path / "mixed.pdf"
+        self._create_mixed_pdf(path)
+        calls = []
+
+        def no_tesseract(page):
+            calls.append(page.number)
+            raise pdfs.OCRUnavailable("OCR is unavailable in this test")
+
+        monkeypatch.setattr(pdfs, "layout_markdown", lambda *_: None)
+        monkeypatch.setattr(pdfs, "ocr_page", no_tesseract)
+        doc = extract(path)
+        assert calls == [1]
+        assert doc.provenance["ocr_failed_pages"] == [2, 3]
+        assert doc.provenance["unreadable_pages"] == [2, 3]
+        assert "No text was extracted from PDF pages 2, 3." in caplog.text
+        assert doc.as_text() == "First digital page.\n\nLast digital page."
+
+    def test_one_page_ocr_error_does_not_disable_ocr_for_later_pages(self, tmp_path, monkeypatch):
+        from echo_app.extractors import pdfs
+
+        path = tmp_path / "mixed.pdf"
+        self._create_mixed_pdf(path)
+
+        def ocr(page):
+            if page.number == 1:
+                raise RuntimeError("Bad page image")
+            return "Later scanned text."
+
+        monkeypatch.setattr(pdfs, "layout_markdown", lambda *_: None)
+        monkeypatch.setattr(pdfs, "ocr_page", ocr)
+        doc = pdfs.extract_pdf(path)
+        assert doc.provenance["unreadable_pages"] == [2]
+        assert doc.provenance["ocr_pages"] == [3]
+        assert "Later scanned text." in doc.as_text()
+
+    def test_layout_page_metadata_keeps_missing_chunks_in_order(self, tmp_path, monkeypatch):
+        from echo_app.extractors import pdfs
+
+        path = tmp_path / "mixed.pdf"
+        self._create_mixed_pdf(path)
+        monkeypatch.setattr(pdfs, "layout_markdown", lambda *_: [
+            {"metadata": {"page_number": 2}, "text": "<!, Start of picture text, > Scanned <!, End of picture text, >"},
+            {"metadata": {"page_number": 4}, "text": "Last layout page."},
+        ])
+        monkeypatch.setattr(pdfs, "ocr_page", lambda page: f"OCR page {page.number + 1}.")
+        doc = pdfs.extract_pdf(path)
+        assert [(block.page, block.text) for block in doc.spoken()] == [
+            (1, "First digital page."), (2, "OCR page 2."), (3, "OCR page 3."), (4, "Last layout page."),
+        ]
+
+    @pytest.mark.parametrize("layout_text", [
+        "<!, Start of picture text, > Scanned text. <!, End of picture text, >",
+        "<!-- Start of picture text -->\nScanned text.<br><!-- End of picture text -->",
+    ])
+    def test_scan_layout_fallback_strips_ocr_sentinels(self, tmp_path, monkeypatch, layout_text):
+        from echo_app.extractors import pdfs
+
+        path = tmp_path / "mixed.pdf"
+        self._create_mixed_pdf(path)
+        monkeypatch.setattr(pdfs, "layout_markdown", lambda *_: [
+            {"metadata": {"page_number": 2}, "text": layout_text},
+        ])
+
+        def no_ocr(_):
+            raise pdfs.OCRUnavailable("Tesseract missing")
+
+        monkeypatch.setattr(pdfs, "ocr_page", no_ocr)
+        doc = pdfs.extract_pdf(path, first_page=2, last_page=2)
+        assert doc.as_text() == "Scanned text."
+        assert any("layout-recovered picture text" in warning for warning in doc.provenance["warnings"])
+
+    def test_lite_path_keeps_clear_two_column_reading_order_and_outline(self, tmp_path, monkeypatch):
+        import pymupdf
+
+        from echo_app.extractors import pdfs
+
+        path = tmp_path / "columns.pdf"
+        sections = [
+            "Left first paragraph, read this at the beginning.",
+            "Right first paragraph, read this after the left.",
+            "Left second paragraph, read this next on the left.",
+            "Right second paragraph, read this one at the end.",
+        ]
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=640)
+            for i, paragraph in enumerate(sections):
+                page.insert_text((30 + (i % 2) * 320, 100 + (i // 2) * 90), paragraph)
+            doc.set_toc([[1, "A chapter", 1]])
+            doc.save(path)
+        monkeypatch.setattr(pdfs, "layout_markdown", lambda *_: None)
+        doc = pdfs.extract_pdf(path)
+        assert [block.text for block in doc.spoken()] == [
+            "A chapter", sections[0], sections[2], sections[1], sections[3],
+        ]
+        assert doc.blocks[0].kind == BlockKind.HEADING
+
+    def test_docling_receives_only_selected_pages(self, tmp_path, monkeypatch):
+        import pymupdf
+
+        from echo_app.document import Block, Document
+        from echo_app.extractors import docling_ext, pdfs
+
+        path = tmp_path / "mixed.pdf"
+        self._create_mixed_pdf(path)
+        monkeypatch.setattr(pdfs, "layout_markdown", lambda *_: None)
+        monkeypatch.setattr(pdfs, "ocr_page", lambda _: "")
+
+        def mocked_docling(selection):
+            with pymupdf.open(selection) as selected:
+                assert len(selected) == 3
+                assert selected[0].get_text().strip() == ""
+                return Document(
+                    blocks=[Block(BlockKind.PARAGRAPH, selected[-1].get_text().strip())],
+                    source_path=selection,
+                    provenance={"backend": "docling"},
+                )
+
+        monkeypatch.setattr(docling_ext, "extract_with_docling", mocked_docling)
+        doc = extract(path, first_page=2, last_page=4, use_docling=True)
+        assert doc.source_path == path
+        assert doc.provenance["backend"] == "docling"
+        assert doc.as_text() == "Last digital page."
+        assert any("2, 3" in warning for warning in doc.provenance["warnings"])
+
     def test_a_text_pdf_extracts_structure(self, demo_data):
         doc = core.extract_document(demo_data / "america_against_america_sample.pdf")
         assert doc.char_count > 1000

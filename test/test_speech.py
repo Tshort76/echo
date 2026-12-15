@@ -2,14 +2,31 @@
 
 import subprocess
 import sys
+from threading import Event, Thread
 
 import pytest
 from mutagen.id3 import ID3
 from mutagen.mp4 import MP4
 
 import echo
-from echo import Chapter, EngineUnavailable, SynthesisError, speak_chapters, split_text
+from echo import (
+    Chapter,
+    EngineUnavailable,
+    Script,
+    ScriptChapter,
+    SpeechControl,
+    SynthesisCancelled,
+    SynthesisError,
+    Utterance,
+    speak_chapters,
+    speak_script,
+    split_text,
+)
+from echo.audio.assemble import audio_duration_ms
+from echo.audio.engines.base import SynthOutput
 from echo.audio.mp3_utils import configure_ffmpeg
+from echo.audio.wav import write_pcm16_wav
+from echo.script import Timing
 from test.test_synthesis import FakeEngine
 
 pytestmark = pytest.mark.skipif(configure_ffmpeg() is None, reason="ffmpeg not available")
@@ -142,6 +159,134 @@ class TestProgress:
 
         result = speak_chapters(CHAPTERS, tmp_path / "out.mp3", engine=FakeEngine(), on_progress=boom)
         assert result.path.exists()
+
+    def test_reports_chapter_and_stages(self, tmp_path):
+        seen = []
+        result = speak_chapters(CHAPTERS, tmp_path / "out.m4b", engine=FakeEngine(), on_event=seen.append)
+        assert seen[0].stage == "synthesis"
+        assert (seen[0].chapter, seen[0].chapter_index, seen[0].chapter_count) == ("Opening", 1, 3)
+        assert seen[0].total_chars == sum(len(c.text) for c in CHAPTERS)
+        assert [e.stage for e in seen[-3:]] == ["assembly", "metadata", "done"]
+        assert seen[-1].completed_chars == seen[-1].total_chars
+        assert seen[-1].audio_ms == result.duration_ms
+        assert set(result.stage_seconds) == {"synthesis", "assembly", "metadata"}
+
+
+class SerialEngine(FakeEngine):
+    max_concurrency = 1
+
+
+class TestControl:
+    def test_cancel_stops_at_chunk_boundary_and_keeps_existing_output_and_resume(self, tmp_path):
+        control = SpeechControl()
+        out = tmp_path / "out.m4b"
+        out.write_bytes(b"existing audiobook")
+        resume = tmp_path / "resume"
+        resume.mkdir()
+        unrelated = resume / "notes.txt"
+        unrelated.write_text("original notes")
+
+        def cancel_after_first(event):
+            if event.stage == "synthesis" and event.completed_chars > 0:
+                control.cancel()
+
+        engine = SerialEngine(with_timings=True)
+        with pytest.raises(SynthesisCancelled):
+            speak_chapters(CHAPTERS, out, engine=engine, resume_dir=resume, control=control, on_event=cancel_after_first)
+        assert engine.calls == 1
+        assert out.read_bytes() == b"existing audiobook"
+        assert len(list(resume.glob("*.wav"))) == 1
+
+        engine = SerialEngine(with_timings=True)
+        result = speak_chapters(CHAPTERS, out, engine=engine, resume_dir=resume, transcript=True)
+        assert engine.calls == 2
+        assert result.reused == 1
+        srt = result.transcript.read_text()
+        assert all(chapter.text in srt for chapter in CHAPTERS)
+        assert list(resume.iterdir()) == [unrelated]
+
+    def test_pause_waits_before_next_utterance(self, tmp_path):
+        control = SpeechControl()
+        paused = Event()
+        finished = Event()
+        engine = SerialEngine()
+        errors = []
+
+        def pause_after_first(event):
+            if event.stage == "synthesis" and event.completed_chars == len(CHAPTERS[0].text):
+                control.pause()
+                paused.set()
+
+        def convert():
+            try:
+                speak_chapters(
+                    CHAPTERS, tmp_path / "out.m4b", engine=engine, control=control, on_event=pause_after_first,
+                )
+            except Exception as error:
+                errors.append(error)
+            finally:
+                finished.set()
+
+        thread = Thread(target=convert)
+        thread.start()
+        try:
+            assert paused.wait(5)
+            assert not finished.wait(0.12)
+            assert engine.calls == 1
+        finally:
+            control.resume()
+            thread.join(5)
+        assert finished.is_set()
+        assert not errors
+        assert engine.calls == 3
+
+    def test_cancel_during_finalizing_preserves_prior_output(self, tmp_path):
+        control = SpeechControl()
+        out = tmp_path / "out.m4b"
+        out.write_bytes(b"existing audiobook")
+
+        def cancel_on_metadata(event):
+            if event.stage == "metadata":
+                control.cancel()
+
+        with pytest.raises(SynthesisCancelled):
+            speak_chapters(CHAPTERS, out, engine=SerialEngine(), control=control, on_event=cancel_on_metadata)
+        assert list(tmp_path.iterdir()) == [out]
+        assert out.read_bytes() == b"existing audiobook"
+
+
+def test_opt_in_cache_reuses_audio_and_timings_after_chapters_move(tmp_path):
+    cache = tmp_path / "cache"
+    engine = FakeEngine(with_timings=True)
+    speak_chapters(CHAPTERS, tmp_path / "first.mp3", engine=engine, cache_dir=cache)
+    assert engine.calls == 3
+
+    engine = FakeEngine(with_timings=True)
+    result = speak_chapters(
+        list(reversed(CHAPTERS)), tmp_path / "new.m4b", engine=engine, cache_dir=cache, transcript=True,
+    )
+    assert engine.calls == 0
+    assert result.reused == 3
+    assert result.transcript.exists()
+    srt = result.transcript.read_text()
+    assert srt.index("Last.") < srt.index("Second words.") < srt.index("First words.")
+
+
+@pytest.mark.parametrize("fmt", ["m4b", "mp3"])
+def test_pauses_account_for_existing_silence_and_shift_chapter_and_cue_timestamps(tmp_path, fmt):
+    class ToneEngine(FakeEngine):
+        async def synthesize(self, text, voice, speed, out_path):
+            write_pcm16_wav(b"\x00\x3f" * 21600 + b"\0\0" * 2400, out_path, rate=24000)
+            return SynthOutput(out_path, timings=[Timing(0, 200, text)])
+
+    script = Script([
+        ScriptChapter("First", [Utterance("Opening", pause_after_ms=350)]),
+        ScriptChapter("Second", [Utterance("Closing", pause_after_ms=1000)]),
+    ])
+    result = speak_script(script, tmp_path / f"out.{fmt}", engine=ToneEngine(), transcript=True)
+    assert result.chapters[1].start_ms == 1250
+    assert "00:00:01,250 --> 00:00:01,450" in result.transcript.read_text()
+    assert audio_duration_ms(result.path) == pytest.approx(2250, abs=85)
 
 
 class TestSplitText:

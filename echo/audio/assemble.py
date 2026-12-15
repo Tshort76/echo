@@ -20,6 +20,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import wave
 from pathlib import Path
 from typing import NamedTuple
 
@@ -69,6 +70,8 @@ def _wav_duration_ms(path: Path) -> int:
                 bytes_per_second = rate * channels * (bits // 8)
                 if not bytes_per_second:
                     raise ValueError(f"{path} has a zero byte rate")
+                if fp.tell() + size > Path(path).stat().st_size:
+                    raise ValueError(f"{path} has a truncated data chunk")
                 return int(size * 1000 / bytes_per_second)
             fp.seek(size + (size % 2), 1)
 
@@ -87,6 +90,31 @@ def audio_duration_ms(path: Path) -> int:
             raise ValueError(f"Could not read the duration of {path}")
         return int(audio.info.length * 1000)
     raise ValueError(f"Unsupported audio suffix for duration: {path.suffix}")
+
+
+def trailing_silence_ms(path: Path, limit_ms: int) -> int:
+    """Measure existing low-level tail audio in PCM16 WAV chunks."""
+    if limit_ms <= 0 or path.suffix.lower() != ".wav":
+        return 0
+    try:
+        with wave.open(str(path), "rb") as stream:
+            if stream.getsampwidth() != 2:
+                return 0
+            rate = stream.getframerate()
+            frame_count = min(stream.getnframes(), (limit_ms * rate + 999) // 1000)
+            stream.setpos(stream.getnframes() - frame_count)
+            channels = stream.getnchannels()
+            width = 2 * channels
+            tail = stream.readframes(frame_count)
+    except (OSError, EOFError, wave.Error):
+        return 0
+    # 32 / 32768 is approximately −60 dBFS. Leave quiet speech alone.
+    count = 0
+    for frame in range(len(tail) - width, -1, -width):
+        if any(abs(sample) > 32 for sample in struct.unpack_from(f"<{channels}h", tail, frame)):
+            break
+        count += 1
+    return min(limit_ms, round(count * 1000 / rate))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -120,14 +148,19 @@ def _atempo_chain(speed: float) -> str:
     return ",".join(f"atempo={f:.6g}" for f in factors)
 
 
-def _concat_list(segments: list[Path], directory: Path) -> Path:
+def _concat_list(
+    segments: list[Path], directory: Path, segment_spans_ms: list[int | None] | None = None
+) -> Path:
     """Write ffmpeg's concat demuxer playlist."""
     listing = directory / "concat.txt"
     lines = []
-    for segment in segments:
+    for i, segment in enumerate(segments):
         # The concat demuxer takes single quotes; escape any in the path.
         escaped = str(segment.resolve()).replace("'", "'\\''")
         lines.append(f"file '{escaped}'")
+        if segment_spans_ms is not None and segment_spans_ms[i] is not None:
+            # Timestamp the next chunk after this chunk and its requested gap.
+            lines.append(f"duration {segment_spans_ms[i] / 1000:.3f}")
     listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return listing
 
@@ -184,6 +217,7 @@ def assemble(
     speed: float = None,
     bitrate: str = None,
     scratch_dir: Path = None,
+    segment_spans_ms: list[int | None] | None = None,
 ) -> Path:
     """Join ``segments`` into ``output_path``.
 
@@ -196,6 +230,8 @@ def assemble(
         bitrate: AAC/MP3 bitrate when re-encoding.
         scratch_dir: where the ffmpeg playlist and metadata files go; the system
             temp directory when omitted. Removed before returning either way.
+        segment_spans_ms: optional audio-plus-pause spans for chunks with silence
+            to insert before the following chunk. Other entries are None.
     """
     if not segments:
         raise AssemblyError("There are no audio segments to join")
@@ -212,10 +248,11 @@ def assemble(
     bitrate = bitrate or defaults.BITRATE
     needs_tempo = speed is not None and abs(speed - 1.0) > 0.001
     suffixes = {Path(s).suffix.lower() for s in segments}
+    needs_silence = bool(segment_spans_ms and any(s is not None for s in segment_spans_ms))
 
     with tempfile.TemporaryDirectory(prefix="echo-assemble-", dir=scratch_dir) as tmp:
         tmpdir = Path(tmp)
-        listing = _concat_list([Path(s) for s in segments], tmpdir)
+        listing = _concat_list([Path(s) for s in segments], tmpdir, segment_spans_ms)
 
         cmd = [_ffmpeg(), "-hide_banner", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", str(listing)]
 
@@ -226,10 +263,15 @@ def assemble(
 
         cmd += ["-map", "0:a"]
 
+        audio_filters = []
+        if needs_silence:
+            audio_filters.append("aresample=async=1:min_hard_comp=0.005:first_pts=0")
         if needs_tempo:
-            cmd += ["-filter:a", _atempo_chain(speed)]
+            audio_filters.append(_atempo_chain(speed))
+        if audio_filters:
+            cmd += ["-filter:a", ",".join(audio_filters)]
 
-        can_stream_copy = fmt == "mp3" and suffixes == {".mp3"} and not needs_tempo
+        can_stream_copy = fmt == "mp3" and suffixes == {".mp3"} and not audio_filters
         if can_stream_copy:
             cmd += ["-c:a", "copy"]
             log.info(f"Joining {len(segments)} chunk(s) by stream copy — no re-encode")

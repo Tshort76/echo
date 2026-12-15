@@ -32,6 +32,7 @@ app = [
     "pymupdf>=1.26,<3",
     "EbookLib>=0.18,<1",
     "beautifulsoup4>=4.12,<5",
+    "PyYAML>=6,<7",
 ]
 # Structured PDF extraction for the app: real heading detection, at the cost of onnxruntime.
 pdf-layout = ["echo-tts[app]", "pymupdf4llm>=1.28,<3"]
@@ -55,6 +56,7 @@ echo = ["data/*.csv", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
+markers = ["integration: opt-in end-to-end speech tests with local model dependencies"]
 # Resolve `import echo...` from the repo root, so pytest works from anywhere.
 pythonpath = ["."]
 filterwarnings = ["ignore::DeprecationWarning"]

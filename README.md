@@ -293,8 +293,47 @@ here rather than from Gemini — the file *is* the interface. See
 
 ## Command line
 
+Start with a short passage. Use `echo-audio` after an editable install, or replace
+it with `python create_audio.py` from this directory.
+
 ```bash
-# Defaults: edge engine, M4B with chapters
+echo-audio --doctor
+echo-audio book.pdf --inspect
+echo-audio book.pdf --preview --voice af_heart
+echo-audio book.pdf --text-only --chapters 1,3-5
+echo-audio book.pdf --preset audiobook --lexicon names.yaml
+```
+
+Inspection and text export work without a speech runtime. Inspection reports
+chapter titles, skipped blocks, unreadable pages and listening time at about
+150 words per minute. The Kokoro generation estimate assumes 24× playback
+speed from a short Apple Silicon benchmark. Check the warnings before rendering
+scanned books. The CLI logs warnings and continues with the available text.
+
+**Presets.** Natural keeps the configured speed and engine pacing. Audiobook
+uses 0.95× and adds space between paragraphs, headings and chapters. Study
+uses 0.9× and longer paragraph breaks. News uses 1.1×. Technical expands common
+English notation such as currency, units and percentages. An explicit `-s`
+overrides the preset rate.
+
+**Pronunciations.** Use a JSON or YAML dictionary of case-sensitive terms.
+The longest matching phrase wins. Book entries override the global dictionary
+at `~/.config/echo/pronunciations.json`. For example, save this as `names.yaml`:
+
+```yaml
+pronunciations:
+  SQL: sequel
+  API: A P I
+```
+
+**Reuse.** Interrupted conversions keep completed chunks beside the audiobook.
+To reuse speech after a successful conversion or an edit, pass
+`--cache-dir ~/Library/Caches/Echo`. The cache stores audio and available word
+timings until you remove its `speech-v1` directory. Each reuse still assembles
+and tags a new file. Omit this option for sensitive material.
+
+```bash
+# Defaults: Kokoro Heart, M4B with chapters
 python create_audio.py book.epub
 
 # Pick an engine, voice and speed
@@ -325,7 +364,14 @@ python create_audio.py --list-voices -e qwen
 | `-m, --meta` | JSON with `title`, `author`, `image_path` |
 | `--first-page`, `--last-page` | PDF page range (1-indexed, inclusive) |
 | `--force-ocr`, `--docling` | override how a PDF is read |
-| `--save`, `--transcript` | also write `.txt` / `.srt` |
+| `--save`, `--transcript` | write `.narration.txt` and request `.srt` when complete word timings exist |
+| `--inspect`, `--text-only` | inspect or export narration before synthesis |
+| `--preview` | audition the opening or a sample when no document is given |
+| `--chapters` | select chapter numbers or inclusive ranges in reading order |
+| `--preset`, `--lexicon` | choose pacing and pronunciation overrides |
+| `--doctor` | check Python, ffmpeg, engine dependencies and cached model configuration |
+| `--cache-dir` | keep synthesized chunks for reuse across conversions |
+| `--json` | print machine-readable results, keeping diagnostics on stderr and previews unopened |
 | `--no-resume` | ignore chunks left by an interrupted run |
 | `--list-engines`, `--list-voices` | inspect what's available |
 | `--debug` | verbose logging |
@@ -340,6 +386,9 @@ python create_audio.py --list-voices -e qwen
 | `--agent` | Deep Research depth: `standard` (default), `max`, `pro` |
 
 Convert a whole folder with `python bulk_generate.py /path/to/books`.
+The batch checks for conflicting names before renaming or writing, skips
+`.narration.txt` exports and requires `--overwrite` to replace existing audio.
+It prepares one book ahead and can synthesize while the previous book is assembled.
 
 ## Desktop app
 
@@ -348,7 +397,22 @@ pip install -r requirements-gui.txt
 python echo_gui.py
 ```
 
-A cross-platform PySide6 UI with everything the CLI can do:
+Drop a file onto the form or use **Browse**. Expand **Engine and voice filters**
+to change engines. Edge sends text to Microsoft. Kokoro and Qwen synthesize
+locally after downloading their models.
+
+- **Review narration** lets you edit or exclude chapters, compare normalization
+  changes and audition selected text. Edits apply to the conversion and leave
+  the original file alone.
+- **Compare voices** plays the same passage with different voices and remembers
+  favorites. The speaker button uses the opening of the selected book.
+- **Settings** holds presets, pronunciations for this book or all books and
+  optional audio reuse. Book dictionaries follow the source path.
+- **Pause** and **Cancel** take effect between requests or processing stages.
+  The active request can finish. Open **Activity** for diagnostic output.
+- **Start queue** resumes saved work after relaunch. The app keeps pending
+  jobs, including reviewed narration, in a private local file until the queue
+  drains or you clear it.
 
 - **One source button, three sources.** It is a split button: clicking it browses
   for a file, and its menu offers **Project Gutenberg…** and **Deep Research…**.
@@ -368,7 +432,7 @@ A cross-platform PySide6 UI with everything the CLI can do:
 - **Behind the gear** — metadata and cover art; extraction options (PDF page range,
   force OCR, Docling); text normalization; save-text, transcript, resume and
   verbosity.
-- **Nothing fails halfway.** Engines and normalizers that need setup are greyed out
+- **Setup checks.** Engines and normalizers that need setup are greyed out
   with the reason attached, so a missing API key or model server is reported before
   a conversion starts rather than an hour into one.
 - **Light and dark themes.** A Material-inspired teal light theme and a

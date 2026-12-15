@@ -225,8 +225,8 @@ Front matter, the licence appendix, and title-page fragments are stripped, and a
 byline heading never becomes a chapter name. `Meditations` (#2680) comes out as 17
 chapters — the introduction, the twelve books, and the appendices.
 
-In the desktop app, **Project Gutenberg…** on the source button opens the same
-search, and fills in the name and metadata fields for you.
+In the desktop app, select **Project Gutenberg** under **Source type** and click
+**Search…**. Choosing a book fills in its name and metadata.
 
 # Researching a topic
 
@@ -265,8 +265,8 @@ With `--save`, two files are kept in `resources/research/` (gitignored):
 The citations are deliberately *not* narrated; they live in the notes file. Without
 `--save`, only the narration source is written, to a temporary directory.
 
-In the desktop app this is the **Deep Research…** entry on the source button, with
-live progress and a stop button.
+In the desktop app, select **Deep Research** under **Source type** and click
+**Research…** to choose a topic. The dialog shows live progress and a stop button.
 
 ## Researching without an API key
 
@@ -414,11 +414,8 @@ locally after downloading their models.
   jobs, including reviewed narration, in a private local file until the queue
   drains or you clear it.
 
-- **One source button, three sources.** It is a split button: clicking it browses
-  for a file, and its menu offers **Project Gutenberg…** and **Deep Research…**.
-  Each opens its own dialog and fills the read-only field beside it with a
-  description of what you chose — a path, a book and edition, or the topic you
-  asked about.
+- **Source type** defaults to **File**. Choose **Project Gutenberg** to search for a book
+  or **Deep Research** to research a topic. Dropping a document switches back to **File**.
 - **Main form** — that source, then engine, voice with language/gender filters and
   a preview button, speed, output format, output path.
 - **A conversion queue.** While a book converts, **Create audiobook** stays live —

@@ -201,21 +201,42 @@ def test_conversion_waits_for_extraction_warning_confirmation(app, book, monkeyp
     assert cancelled == [True]
 
 
-class TestSourceSplitButton:
-    def test_it_offers_all_three_sources(self, window):
-        actions = window.convert_tab.source_btn.menu().actions()
-        assert [a.text() for a in actions] == ["Browse…", "Project Gutenberg…", "Deep Research…"]
+class TestSourceType:
+    def test_file_pickers_are_identical_plain_buttons(self, window):
+        from PySide6.QtWidgets import QPushButton
 
-    def test_browse_is_the_default_action(self, window):
         tab = window.convert_tab
-        assert tab.source_btn.defaultAction() is tab.browse_action
-        assert tab.source_btn.defaultAction().text() == "Browse…"
+        assert tab.source_type.currentText() == "File"
+        assert type(tab.source_btn) is type(tab.output_browse) is QPushButton
+        assert tab.source_btn.text() == tab.output_browse.text() == "Browse…"
+        assert tab.source_btn.menu() is tab.output_browse.menu() is None
+        assert tab.source_btn.sizeHint() == tab.output_browse.sizeHint()
+
+    @pytest.mark.parametrize("kind, label, picker", [
+        ("File", "Browse…", "_pick_input"),
+        ("Project Gutenberg", "Search…", "_pick_gutenberg"),
+        ("Deep Research", "Research…", "_pick_research"),
+    ])
+    def test_selection_only_opens_dialog_on_click(self, window, monkeypatch, kind, label, picker):
+        tab = window.convert_tab
+        clicks = []
+        monkeypatch.setattr(tab, picker, lambda: clicks.append(kind))
+        tab.source_type.setCurrentText(kind)
+        assert not clicks and tab.source_btn.text() == label
+        tab.source_btn.click()
+        assert clicks == [kind]
+
+    def test_changing_type_clears_previous_input_and_file_selection_resets_type(self, window, book):
+        tab = window.convert_tab
+        select_file(tab, book)
+        tab.source_type.setCurrentText("Project Gutenberg")
+        assert not tab.input_edit.text() and not tab.output_edit.text()
+        assert tab.review_btn.isHidden()
+        with pytest.raises(ValueError, match="choose a source"):
+            tab.gather()
+        select_file(tab, book)
+        assert tab.source_type.currentText() == "File"
         assert tab.source_btn.text() == "Browse…"
-
-    def test_it_is_a_split_button(self, window):
-        from PySide6.QtWidgets import QToolButton
-
-        assert window.convert_tab.source_btn.popupMode() == QToolButton.ToolButtonPopupMode.MenuButtonPopup
 
 
 class TestSourceSelection:

@@ -20,7 +20,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QSize, QStandardPaths, Qt, QTimer
-from PySide6.QtGui import QAction, QFont, QFontMetrics
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -36,7 +36,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -954,44 +953,26 @@ class ConvertTab(QWidget):
 
         self.input_edit = QLineEdit()
         self.input_edit.setReadOnly(True)
-        self.input_edit.setPlaceholderText("Drop a document here or choose a source")
+        self.input_edit.setPlaceholderText("Drop a document here or browse for a file")
 
-        # One split button rather than three: clicking the body browses (the common
-        # case), the arrow offers the other two sources.
-        self.source_btn = QToolButton()
-        self.source_btn.setObjectName("sourceBrowse")
-        self.source_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.source_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        self.source_btn.setCursor(Qt.PointingHandCursor)
-
-        self.browse_action = QAction("Browse…", self)
-        self.browse_action.setToolTip("Choose a PDF, EPUB, Markdown or text file")
-        self.browse_action.triggered.connect(self._pick_input)
-        self.gutenberg_action = QAction("Project Gutenberg…", self)
-        self.gutenberg_action.setToolTip("Search Project Gutenberg for a free public-domain book")
-        self.gutenberg_action.triggered.connect(self._pick_gutenberg)
-        self.research_action = QAction("Deep Research…", self)
-        self.research_action.setToolTip("Have Gemini research a topic, then narrate the report")
-        self.research_action.triggered.connect(self._pick_research)
-
-        source_menu = QMenu(self.source_btn)
-        source_menu.addAction(self.browse_action)
-        source_menu.addAction(self.gutenberg_action)
-        source_menu.addAction(self.research_action)
-        self.source_btn.setMenu(source_menu)
-        # Browse is the default: pressing the button body does it directly.
-        self.source_btn.setDefaultAction(self.browse_action)
-        self.source_btn.setText(self.browse_action.text())  # QAction.iconText strips the ellipsis.
+        self.source_type = QComboBox()
+        self.source_type.setAccessibleName("Source type")
+        self.source_type.addItem("File", gs.FILE)
+        self.source_type.addItem("Project Gutenberg", gs.GUTENBERG)
+        self.source_type.addItem("Deep Research", gs.RESEARCH)
+        self.source_btn = QPushButton("Browse…")
+        self.source_type.currentIndexChanged.connect(self._source_type_changed)
+        self.source_btn.clicked.connect(self._choose_source)
 
         input_row = QHBoxLayout()
         input_row.setSpacing(8)
         input_row.setContentsMargins(0, 0, 0, 0)
         input_row.addWidget(self.input_edit, 1)
-        input_row.addWidget(self.source_btn)
         self.review_btn = QPushButton("Review text…")
         self.review_btn.setToolTip("Edit the text Echo will read and choose chapters. The source stays unchanged.")
         self.review_btn.hide()
         input_row.addWidget(self.review_btn)
+        input_row.addWidget(self.source_btn)
 
         # Engine choices come from the backend registry; unavailable ones stay
         # visible but disabled, with the reason in their tooltip.
@@ -1028,12 +1009,9 @@ class ConvertTab(QWidget):
 
         self.output_edit = QLineEdit()
         self.output_edit.setPlaceholderText("Choose a source to suggest an output file")
-        output_browse = QPushButton("Browse…")
-        output_browse.clicked.connect(self._pick_output)
-        # macOS supplies smaller metrics for tool buttons than for push buttons.
-        output_browse.ensurePolished()
-        self.source_btn.setFixedSize(output_browse.sizeHint() + QSize(gstyle.SOURCE_MENU_WIDTH, 0))
-        output_row = self._row(self.output_edit, output_browse)
+        self.output_browse = QPushButton("Browse…")
+        self.output_browse.clicked.connect(self._pick_output)
+        output_row = self._row(self.output_edit, self.output_browse)
         output_row.setSpacing(8)
 
         # A grid (rather than a form) so the "Voice:" label can span and center
@@ -1043,7 +1021,9 @@ class ConvertTab(QWidget):
         form.setVerticalSpacing(12)
         form.setColumnStretch(1, 1)
         r = 0
-        # "Source", not "Input file" — it may be a research topic or a catalogue entry.
+        form.addWidget(QLabel("Source type:"), r, 0)
+        form.addWidget(self.source_type, r, 1)
+        r += 1
         form.addWidget(QLabel("Source:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
         form.addLayout(input_row, r, 1)
         r += 1
@@ -1226,9 +1206,44 @@ class ConvertTab(QWidget):
             row.addWidget(button)
         return row
 
+    def _choose_source(self) -> None:
+        pick = {gs.FILE: self._pick_input, gs.GUTENBERG: self._pick_gutenberg, gs.RESEARCH: self._pick_research}
+        pick[self.source_type.currentData()]()
+
+    def _source_type_changed(self) -> None:
+        kind = self.source_type.currentData()
+        if self._source and self._source.kind != kind:
+            if self._reviewed and QMessageBox.question(
+                self, "Change source type?", "Changing the source discards your reviewed text and chapter selection.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                self.source_type.setCurrentIndex(self.source_type.findData(self._source.kind))
+                return
+            self._source = None
+            self._lexicon = {}
+            self.reset_review()
+            self.review_btn.hide()
+            self.settings.book_lexicon.setEnabled(False)
+            self.input_edit.clear()
+            self.input_edit.setToolTip("")
+            self.output_edit.clear()
+            for key, field in (("title", self.settings.title_edit), ("author", self.settings.author_edit),
+                               ("image_path", self.settings.cover_edit)):
+                if field.text() == self._suggested_meta.get(key):
+                    field.clear()
+            self._suggested_meta.clear()
+        label, hint = {
+            gs.FILE: ("Browse…", "Drop a document here or browse for a file"),
+            gs.GUTENBERG: ("Search…", "Find a public-domain book by title or author"),
+            gs.RESEARCH: ("Research…", "Choose a topic for Gemini Deep Research"),
+        }[kind]
+        self.source_btn.setText(label)
+        self.input_edit.setPlaceholderText(hint)
+
     def _set_source(self, source: gs.SourceSelection) -> None:
         """Adopt a chosen source: describe it, and rename the output after it."""
         self._source = source
+        self.source_type.setCurrentIndex(self.source_type.findData(source.kind))
         self._lexicon = {}
         path = self._book_dictionary()
         if path and path.exists():

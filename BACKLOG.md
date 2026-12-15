@@ -327,11 +327,9 @@ Recorded so they don't get re-litigated. Change them deliberately, not by drift.
   The Gemini API path is the key-based one.
 - **Gutenberg ranking does not privilege exact title matches** — canonical editions
   usually carry a subtitle, so exact-match ranking promotes obscure reprints.
-- **One source button, not three.** File, Gutenberg and research each get a dialog
-  behind a split button whose default action is Browse; the field beside it is a
-  read-only *description* of the choice, not the choice itself. This is why
-  `SourceSelection.name` exists — research has no filename to derive an output name
-  from.
+- **Source type** selects File, Project Gutenberg or Deep Research. The source
+  action opens the corresponding dialog. Both file pickers use plain Browse
+  buttons. The source description remains separate from the output name.
 - **The conversion queue is serial, not parallel.** Within one book the
   synthesizer already keeps `engine.max_concurrency` requests in flight, so a
   second simultaneous book doubles the connection count against the same

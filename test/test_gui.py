@@ -94,6 +94,16 @@ def test_pronunciations_follow_only_the_selected_book(window, book, tmp_path, mo
 
 
 class TestLayout:
+    def test_review_follows_source_and_compare_follows_filters(self, window, book):
+        tab = window.convert_tab
+        assert tab.review_btn.isHidden()
+        select_file(tab, book)
+        assert not tab.review_btn.isHidden()
+        tab.voice_picker.filters_btn.setChecked(True)
+        assert not tab.compare_btn.isHidden()
+        tab.voice_picker.filters_btn.setChecked(False)
+        assert tab.compare_btn.isHidden()
+
     def test_the_window_is_a_single_convert_view(self, window):
         assert window.findChild(QTabWidget) is None
 

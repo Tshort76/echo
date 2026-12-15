@@ -984,9 +984,14 @@ class ConvertTab(QWidget):
         self.source_btn.setText(self.browse_action.text())  # QAction.iconText strips the ellipsis.
 
         input_row = QHBoxLayout()
+        input_row.setSpacing(8)
         input_row.setContentsMargins(0, 0, 0, 0)
         input_row.addWidget(self.input_edit, 1)
         input_row.addWidget(self.source_btn)
+        self.review_btn = QPushButton("Review text…")
+        self.review_btn.setToolTip("Edit the text Echo will read and choose chapters. The source stays unchanged.")
+        self.review_btn.hide()
+        input_row.addWidget(self.review_btn)
 
         # Engine choices come from the backend registry; unavailable ones stay
         # visible but disabled, with the reason in their tooltip.
@@ -1026,6 +1031,7 @@ class ConvertTab(QWidget):
         output_browse = QPushButton("Browse…")
         output_browse.clicked.connect(self._pick_output)
         output_row = self._row(self.output_edit, output_browse)
+        output_row.setSpacing(8)
 
         # A grid (rather than a form) so the "Voice:" label can span and center
         # against the two-row voice picker instead of top-aligning on its filters.
@@ -1045,7 +1051,10 @@ class ConvertTab(QWidget):
         engine_options.toggled.connect(self.engine_combo.setVisible)
         self.engine_combo.setAccessibleName("TTS engine")
         self.engine_combo.hide()
-        self.voice_picker.layout().addWidget(self.engine_combo, 3, 0, 1, 5)
+        self.compare_btn = QPushButton("Compare voices…")
+        self.compare_btn.hide()
+        engine_options.toggled.connect(self.compare_btn.setVisible)
+        self.voice_picker.layout().addLayout(self._row(self.engine_combo, self.compare_btn), 3, 0, 1, 5)
 
         def describe_engine():
             mode = "Online · sends text to Microsoft" if self.current_engine() == "edge" else "Local"
@@ -1229,9 +1238,10 @@ class ConvertTab(QWidget):
                 self._lexicon = mapping
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "Couldn’t load book pronunciations", str(exc))
+        self.review_btn.show()
         self.settings.book_lexicon.setEnabled(True)
         self.reset_review()
-        self.input_edit.setText(source.display)
+        self.input_edit.setText(source.path.name if source.kind == gs.FILE else source.display)
         # setText leaves the cursor at the end, which scrolls a long description so
         # only its tail is visible. The beginning is the useful part.
         self.input_edit.setCursorPosition(0)
@@ -1526,10 +1536,8 @@ class MainWindow(QMainWindow):
         activity_btn.toggled.connect(output_card.setVisible)
         status_row.addWidget(activity_btn)
 
-        self.review_btn = QPushButton("Review narration…")
-        self.review_btn.clicked.connect(self._review)
-        self.compare_btn = QPushButton("Compare voices…")
-        self.compare_btn.clicked.connect(self._compare)
+        self.convert_tab.review_btn.clicked.connect(self._review)
+        self.convert_tab.compare_btn.clicked.connect(self._compare)
         self.start_queue_btn = QPushButton("Start queue")
         self.start_queue_btn.clicked.connect(self._start_waiting)
         self.pause_btn = QPushButton("Pause")
@@ -1541,9 +1549,7 @@ class MainWindow(QMainWindow):
         self.cancel_btn.hide()
 
         actions = QHBoxLayout()
-        actions.addWidget(self.review_btn)
-        actions.addWidget(self.compare_btn)
-        actions.addStretch()
+        actions.addWidget(self.convert_tab.convert_btn, 1)
         actions.addWidget(self.start_queue_btn)
         actions.addWidget(self.pause_btn)
         actions.addWidget(self.cancel_btn)
@@ -1553,7 +1559,6 @@ class MainWindow(QMainWindow):
         outer.setSpacing(10)
         outer.addWidget(convert_area, 0)  # hugs its content (no filler gap)
         outer.addLayout(actions)
-        outer.addWidget(self.convert_tab.convert_btn)
         outer.addLayout(status_row)
         outer.addWidget(output_card, 1)  # takes the slack; grows with the window
         self.setCentralWidget(central)
@@ -1624,8 +1629,8 @@ class MainWindow(QMainWindow):
         it queues the next one.
         """
         self.convert_tab.voice_picker.preview_btn.setEnabled(not running)
-        self.review_btn.setEnabled(not running)
-        self.compare_btn.setEnabled(not running)
+        self.convert_tab.review_btn.setEnabled(not running)
+        self.convert_tab.compare_btn.setEnabled(not running)
         self.pause_btn.setVisible(running and self.queue.current is not None)
         self.cancel_btn.setVisible(running and self.queue.current is not None)
         self.progress.setVisible(running)

@@ -131,7 +131,7 @@ class NarrationReview(QDialog):
 
     def __init__(self, prepared, speed: float, compare, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Review narration")
+        self.setWindowTitle("Review text and chapters")
         self.resize(660, 550)
         self._chapters = deepcopy(prepared.chapters)
         self._active = 0

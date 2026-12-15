@@ -401,10 +401,10 @@ Drop a file onto the form or use **Browse**. Expand **Engine and voice filters**
 to change engines. Edge sends text to Microsoft. Kokoro and Qwen synthesize
 locally after downloading their models.
 
-- **Review narration** lets you edit or exclude chapters, compare normalization
+- **Review text** appears beside Browse after you select a source. You can edit or exclude chapters, compare normalization
   changes and audition selected text. Edits apply to the conversion and leave
   the original file alone.
-- **Compare voices** plays the same passage with different voices and remembers
+- **Compare voices** under **Engine and voice filters** plays the same passage with different voices and remembers
   favorites. The speaker button uses the opening of the selected book.
 - **Settings** holds presets, pronunciations for this book or all books and
   optional audio reuse. Book dictionaries follow the source path.

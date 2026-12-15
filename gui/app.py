@@ -1030,6 +1030,9 @@ class ConvertTab(QWidget):
         self.output_edit.setPlaceholderText("Choose a source to suggest an output file")
         output_browse = QPushButton("Browse…")
         output_browse.clicked.connect(self._pick_output)
+        # macOS supplies smaller metrics for tool buttons than for push buttons.
+        output_browse.ensurePolished()
+        self.source_btn.setFixedSize(output_browse.sizeHint() + QSize(gstyle.SOURCE_MENU_WIDTH, 0))
         output_row = self._row(self.output_edit, output_browse)
         output_row.setSpacing(8)
 

@@ -141,6 +141,7 @@ def palette_for(mode: str, app: QApplication = None) -> Palette:
 
 # Width of the drop-down well on a QComboBox. Also sets the combo's right padding,
 # so a long voice id is never drawn underneath the chevron.
+SOURCE_MENU_WIDTH = 26
 _ARROW_WELL = 24
 _CHEVRON_PX = 13
 
@@ -226,7 +227,7 @@ def _combo_rules(chevron: Path | None, p: Palette = MATERIAL_LIGHT) -> str:
     QToolButton#sourceBrowse::menu-button {{
         subcontrol-origin: padding;
         subcontrol-position: center right;
-        width: 26px;
+        width: {SOURCE_MENU_WIDTH}px;
         border-left: 1px solid {p.border};
     }}
     QComboBox::down-arrow, QToolButton#sourceBrowse::menu-arrow {{
@@ -330,7 +331,7 @@ def _stylesheet(p: Palette) -> str:
         font-weight: 600;
     }}
     /* Offset Qt’s built-in tool button margins and reserve the 26px menu area. */
-    QToolButton#sourceBrowse {{ padding: 5px 34px 6px 9px; }}
+    QToolButton#sourceBrowse {{ font-size: 13pt; padding: 5px 34px 6px 9px; }}
     QPushButton:hover, QToolButton#sourceBrowse:hover {{ background: {p.hover_bg}; border-color: {p.hover_border}; }}
     QPushButton:pressed, QToolButton#sourceBrowse:pressed {{ background: {p.pressed_bg}; }}
     QPushButton:disabled, QToolButton#sourceBrowse:disabled {{

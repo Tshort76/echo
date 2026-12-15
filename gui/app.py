@@ -959,6 +959,7 @@ class ConvertTab(QWidget):
         # One split button rather than three: clicking the body browses (the common
         # case), the arrow offers the other two sources.
         self.source_btn = QToolButton()
+        self.source_btn.setObjectName("sourceBrowse")
         self.source_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.source_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         self.source_btn.setCursor(Qt.PointingHandCursor)
@@ -980,6 +981,7 @@ class ConvertTab(QWidget):
         self.source_btn.setMenu(source_menu)
         # Browse is the default: pressing the button body does it directly.
         self.source_btn.setDefaultAction(self.browse_action)
+        self.source_btn.setText(self.browse_action.text())  # QAction.iconText strips the ellipsis.
 
         input_row = QHBoxLayout()
         input_row.setContentsMargins(0, 0, 0, 0)

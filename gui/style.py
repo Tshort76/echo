@@ -223,7 +223,13 @@ def _combo_rules(chevron: Path | None, p: Palette = MATERIAL_LIGHT) -> str:
         border-left: 1px solid {p.border};
         background: transparent;
     }}
-    QComboBox::down-arrow {{
+    QToolButton#sourceBrowse::menu-button {{
+        subcontrol-origin: padding;
+        subcontrol-position: center right;
+        width: 26px;
+        border-left: 1px solid {p.border};
+    }}
+    QComboBox::down-arrow, QToolButton#sourceBrowse::menu-arrow {{
         image: url("{chevron.as_posix()}");
         width: {_CHEVRON_PX}px;
         height: {_CHEVRON_PX}px;
@@ -315,7 +321,7 @@ def _stylesheet(p: Palette) -> str:
     }}
 
     /* ---- Buttons (secondary by default) ---- */
-    QPushButton {{
+    QPushButton, QToolButton#sourceBrowse {{
         background: {p.surface};
         border: 1px solid {p.border_strong};
         border-radius: 8px;
@@ -323,9 +329,11 @@ def _stylesheet(p: Palette) -> str:
         color: {p.text};
         font-weight: 600;
     }}
-    QPushButton:hover {{ background: {p.hover_bg}; border-color: {p.hover_border}; }}
-    QPushButton:pressed {{ background: {p.pressed_bg}; }}
-    QPushButton:disabled {{
+    /* Offset Qt’s built-in tool button margins and reserve the 26px menu area. */
+    QToolButton#sourceBrowse {{ padding: 5px 34px 6px 9px; }}
+    QPushButton:hover, QToolButton#sourceBrowse:hover {{ background: {p.hover_bg}; border-color: {p.hover_border}; }}
+    QPushButton:pressed, QToolButton#sourceBrowse:pressed {{ background: {p.pressed_bg}; }}
+    QPushButton:disabled, QToolButton#sourceBrowse:disabled {{
         color: {p.disabled_text}; background: {p.disabled_bg}; border-color: {p.border};
     }}
 

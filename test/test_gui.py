@@ -200,6 +200,7 @@ class TestSourceSplitButton:
         tab = window.convert_tab
         assert tab.source_btn.defaultAction() is tab.browse_action
         assert tab.source_btn.defaultAction().text() == "Browse…"
+        assert tab.source_btn.text() == "Browse…"
 
     def test_it_is_a_split_button(self, window):
         from PySide6.QtWidgets import QToolButton

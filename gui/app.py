@@ -19,7 +19,7 @@ from copy import deepcopy
 from importlib.util import find_spec
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QSize, QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QSize, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication,
@@ -60,6 +60,7 @@ from gui import style as gstyle
 from gui import voices as gv
 from gui.jobs import ConversionJob, ConversionQueue, write_private_json
 from gui.narration import NarrationReview, VoiceComparison, edit_pronunciations, excerpt
+from gui.source_picker import SourcePicker, research_depth, section
 from gui.style import apply_theme
 from gui.workers import (
     ConversionWorker,
@@ -107,6 +108,7 @@ CATALOGUE_LANGUAGES: tuple[tuple[str, str], ...] = (
 class SpeedControl(QWidget):
     """A slider + label for the playback-speed multiplier (0.5×–3.0×, step 0.05)."""
 
+    changed = Signal()
     _MIN, _MAX, _STEP = 0.5, 3.0, 0.05
 
     def __init__(self, initial: float = 1.0, parent=None):
@@ -119,6 +121,7 @@ class SpeedControl(QWidget):
         self._label = QLabel()
         self._label.setMinimumWidth(48)
         self._slider.valueChanged.connect(self._sync_label)
+        self._slider.valueChanged.connect(lambda _: self.changed.emit())
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -140,12 +143,10 @@ class SpeedControl(QWidget):
 
 
 class VoicePicker(QFrame):
-    """A bordered 'voice' component: a filter row (language/gender) above the
-    actual voice selector, whose leading audio button previews the voice."""
+    """Voice selector with preview and collapsible language and gender filters."""
 
     def __init__(self, default_voice: str, engine: str = None, parent=None):
         super().__init__(parent)
-        self.setObjectName("voicebox")
         self._engine = engine or ec.DEFAULT_ENGINE
         self._all_voices = gv.load_voices(self._engine)
         self._default_voice = default_voice
@@ -179,7 +180,7 @@ class VoicePicker(QFrame):
         pick_row.addWidget(self.preview_btn)
 
         grid = QGridLayout(self)
-        grid.setContentsMargins(10, 8, 10, 8)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(8)
         # Row 0 — filters
@@ -707,13 +708,7 @@ class ResearchDialog(QDialog):
         self.name_edit.textEdited.connect(self._name_touched)
         self._name_is_auto = True
 
-        self.agent_combo = QComboBox()
-        self.agent_combo.addItem("Standard — a few minutes", "standard")
-        self.agent_combo.addItem("Max — many more searches, slower", "max")
-        self.agent_combo.addItem("Pro", "pro")
-        idx = self.agent_combo.findData(ec.RESEARCH_AGENT)
-        if idx >= 0:
-            self.agent_combo.setCurrentIndex(idx)
+        self.agent_combo = research_depth()
 
         self.keep_check = QCheckBox("Keep the report and its citations in the project")
         self.keep_check.setChecked(True)
@@ -951,28 +946,13 @@ class ConvertTab(QWidget):
         self._reviewed_for = None
         self._review_stale = False
 
-        self.input_edit = QLineEdit()
-        self.input_edit.setReadOnly(True)
-        self.input_edit.setPlaceholderText("Drop a document here or browse for a file")
-
-        self.source_type = QComboBox()
-        self.source_type.setAccessibleName("Source type")
-        self.source_type.addItem("File", gs.FILE)
-        self.source_type.addItem("Project Gutenberg", gs.GUTENBERG)
-        self.source_type.addItem("Deep Research", gs.RESEARCH)
-        self.source_btn = QPushButton("Browse…")
-        self.source_type.currentIndexChanged.connect(self._source_type_changed)
-        self.source_btn.clicked.connect(self._choose_source)
-
-        input_row = QHBoxLayout()
-        input_row.setSpacing(8)
-        input_row.setContentsMargins(0, 0, 0, 0)
-        input_row.addWidget(self.input_edit, 1)
-        self.review_btn = QPushButton("Review text…")
-        self.review_btn.setToolTip("Edit the text Echo will read and choose chapters. The source stays unchanged.")
-        self.review_btn.hide()
-        input_row.addWidget(self.review_btn)
-        input_row.addWidget(self.source_btn)
+        self.picker = SourcePicker()
+        self.picker.change_requested.connect(self._source_type_changed)
+        self.picker.drop.clicked.connect(self._pick_input)
+        self.picker.search.clicked.connect(self._pick_gutenberg)
+        self.picker.start.clicked.connect(self._pick_research)
+        self.picker.change.clicked.connect(self._change_source)
+        self.review_btn = self.picker.review
 
         # Engine choices come from the backend registry; unavailable ones stay
         # visible but disabled, with the reason in their tooltip.
@@ -1014,22 +994,15 @@ class ConvertTab(QWidget):
         output_row = self._row(self.output_edit, self.output_browse)
         output_row.setSpacing(8)
 
-        # A grid (rather than a form) so the "Voice:" label can span and center
-        # against the two-row voice picker instead of top-aligning on its filters.
-        form = QGridLayout()
-        form.setHorizontalSpacing(10)
-        form.setVerticalSpacing(12)
-        form.setColumnStretch(1, 1)
-        r = 0
-        form.addWidget(QLabel("Source type:"), r, 0)
-        form.addWidget(self.source_type, r, 1)
-        r += 1
-        form.addWidget(QLabel("Source:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        form.addLayout(input_row, r, 1)
-        r += 1
-        form.addWidget(QLabel("Narrator:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        form.addWidget(self.voice_picker, r, 1)
-        r += 1
+        source = section("Source")
+        source.layout().addWidget(self.picker)
+        narrator = section("Narrator")
+        narrator.layout().addWidget(self.voice_picker)
+        self.speed.changed.connect(self._update_duration)
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("Speed"))
+        speed_row.addWidget(self.speed, 1)
+        narrator.layout().addLayout(speed_row)
         engine_options = self.voice_picker.filters_btn
         engine_options.toggled.connect(self.engine_combo.setVisible)
         self.engine_combo.setAccessibleName("TTS engine")
@@ -1047,14 +1020,16 @@ class ConvertTab(QWidget):
         describe_engine()
         if start >= 0 and not self.engine_combo.model().item(start).isEnabled():
             engine_options.setChecked(True)
-        form.addWidget(QLabel("Speed:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        form.addWidget(self.speed, r, 1)
-        r += 1
-        form.addWidget(QLabel("Format:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        form.addWidget(self.format_combo, r, 1)
-        r += 1
-        form.addWidget(QLabel("Output file:"), r, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        form.addLayout(output_row, r, 1)
+        output = section("Output")
+        form = QGridLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        form.setColumnStretch(1, 1)
+        form.addWidget(QLabel("Format"), 0, 0)
+        form.addWidget(self.format_combo, 0, 1)
+        form.addWidget(QLabel("Save to"), 1, 0)
+        form.addLayout(output_row, 1, 1)
+        output.layout().addLayout(form)
 
         # Advanced settings live in a modal dialog opened by the status-bar gear.
         self.settings = SettingsDialog(self)
@@ -1066,19 +1041,17 @@ class ConvertTab(QWidget):
         self.settings.book_lexicon.setEnabled(False)
         self.settings.global_lexicon.clicked.connect(self._edit_global_lexicon)
 
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        self.summary.setTextFormat(Qt.TextFormat.PlainText)
-        self.summary.hide()
         self.convert_btn = QPushButton("Create audiobook")
         self.convert_btn.setObjectName("primary")  # accent-styled primary action
         self.convert_btn.setDefault(True)
+        self.convert_btn.setEnabled(False)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        layout.addLayout(form)
-        layout.addWidget(self.summary)
+        layout.addWidget(source)
+        layout.addWidget(narrator)
+        layout.addWidget(output)
         layout.addStretch(1)
         self._load_preferences()
 
@@ -1115,7 +1088,7 @@ class ConvertTab(QWidget):
     def reset_review(self) -> None:
         self._reviewed = self._reviewed_for = None
         self._review_stale = False
-        self.summary.hide()
+        self._update_summary()
 
     def matches_review(self, params: dict) -> bool:
         return self._reviewed is not None and not self._review_stale and params == self._reviewed_for
@@ -1124,12 +1097,16 @@ class ConvertTab(QWidget):
         self._reviewed_for = params
         self._reviewed = deepcopy(prepared)
         self._review_stale = False
-        title = " · ".join(filter(None, (prepared.title, prepared.author)))
-        chapters = len(prepared.chapters)
-        minutes = round(prepared.duration_seconds(self.speed.value()) / 60)
-        info = f"{chapters} chapter{'s' if chapters != 1 else ''} · {prepared.word_count:,} words · ~{minutes} min"
-        self.summary.setText(f"{title}\n{info}" if title else info)
-        self.summary.show()
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        if self._source:
+            self.picker.describe(self._source, self._reviewed)
+            self._update_duration()
+
+    def _update_duration(self) -> None:
+        if self._source:
+            self.picker.update_duration(self.speed.value())
 
     def confirm_reprepare(self) -> bool:
         if self._reviewed is None:
@@ -1206,44 +1183,44 @@ class ConvertTab(QWidget):
             row.addWidget(button)
         return row
 
-    def _choose_source(self) -> None:
-        pick = {gs.FILE: self._pick_input, gs.GUTENBERG: self._pick_gutenberg, gs.RESEARCH: self._pick_research}
-        pick[self.source_type.currentData()]()
+    def _allow_replacement(self) -> bool:
+        return self._reviewed is None or QMessageBox.question(
+            self, "Change source?", "Changing the source discards your reviewed text and chapter selection.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
 
-    def _source_type_changed(self) -> None:
-        kind = self.source_type.currentData()
-        if self._source and self._source.kind != kind:
-            if self._reviewed and QMessageBox.question(
-                self, "Change source type?", "Changing the source discards your reviewed text and chapter selection.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            ) != QMessageBox.Yes:
-                self.source_type.setCurrentIndex(self.source_type.findData(self._source.kind))
+    def _change_source(self) -> None:
+        if self._source:
+            self._source_type_changed(self._source.kind, clear=True)
+
+    def _source_type_changed(self, kind: str, clear: bool = False) -> None:
+        if self._source:
+            if not clear and self._source.kind == kind:
+                return
+            if not self._allow_replacement():
+                self.picker.tabs[self._source.kind].setChecked(True)
                 return
             self._source = None
             self._lexicon = {}
             self.reset_review()
-            self.review_btn.hide()
+            self.convert_btn.setEnabled(False)
             self.settings.book_lexicon.setEnabled(False)
-            self.input_edit.clear()
-            self.input_edit.setToolTip("")
             self.output_edit.clear()
             for key, field in (("title", self.settings.title_edit), ("author", self.settings.author_edit),
                                ("image_path", self.settings.cover_edit)):
                 if field.text() == self._suggested_meta.get(key):
                     field.clear()
             self._suggested_meta.clear()
-        label, hint = {
-            gs.FILE: ("Browse…", "Drop a document here or browse for a file"),
-            gs.GUTENBERG: ("Search…", "Find a public-domain book by title or author"),
-            gs.RESEARCH: ("Research…", "Choose a topic for Gemini Deep Research"),
-        }[kind]
-        self.source_btn.setText(label)
-        self.input_edit.setPlaceholderText(hint)
+        self.picker.show_input(kind)
+        {gs.FILE: self.picker.drop, gs.GUTENBERG: self.picker.query, gs.RESEARCH: self.picker.topic}[kind].setFocus()
 
     def _set_source(self, source: gs.SourceSelection) -> None:
-        """Adopt a chosen source: describe it, and rename the output after it."""
+        """Adopt a chosen source and rename the output after it."""
+        if not self._allow_replacement():
+            return
         self._source = source
-        self.source_type.setCurrentIndex(self.source_type.findData(source.kind))
+        self.picker.show_book(source)
+        self.convert_btn.setEnabled(True)
         self._lexicon = {}
         path = self._book_dictionary()
         if path and path.exists():
@@ -1256,14 +1233,8 @@ class ConvertTab(QWidget):
                 self._lexicon = mapping
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "Couldn’t load book pronunciations", str(exc))
-        self.review_btn.show()
         self.settings.book_lexicon.setEnabled(True)
         self.reset_review()
-        self.input_edit.setText(source.path.name if source.kind == gs.FILE else source.display)
-        # setText leaves the cursor at the end, which scrolls a long description so
-        # only its tail is visible. The beginning is the useful part.
-        self.input_edit.setCursorPosition(0)
-        self.input_edit.setToolTip(f"{source.display}\n\nReads: {source.path}")
         self.output_edit.clear()  # any previous output name no longer fits
         self._autofill_output()
 
@@ -1321,6 +1292,9 @@ class ConvertTab(QWidget):
         fills the metadata fields in — without overwriting anything already typed.
         """
         dialog = GutenbergDialog(self)
+        if query := self.picker.query.text().strip():
+            dialog.title_edit.setText(query)
+            dialog._search()
         if dialog.exec() != QDialog.Accepted or dialog.result_book is None:
             return
         self._set_source(
@@ -1334,6 +1308,8 @@ class ConvertTab(QWidget):
     def _pick_research(self) -> None:
         """Run Gemini Deep Research, then narrate the report it produced."""
         dialog = ResearchDialog(self)
+        dialog.topic_edit.setPlainText(self.picker.topic.toPlainText())
+        dialog.agent_combo.setCurrentIndex(self.picker.depth.currentIndex())
         if dialog.exec() != QDialog.Accepted or dialog.result_research is None:
             return
         self._set_source(gs.SourceSelection.from_research(dialog.result_research))
@@ -1448,7 +1424,7 @@ class MainWindow(QMainWindow):
     def __init__(self, state: QSettings | None = None, queue_path: Path | None = None):
         super().__init__()
         self.setWindowTitle("echo — text to audio")
-        self.resize(780, 600)
+        self.resize(780, 646)
         self.setMinimumSize(600, 460)
         self._worker = None  # keep a reference so the QThread isn't GC'd mid-run
         self._last_output = None  # most recent generated file, for the play button
@@ -1944,7 +1920,7 @@ class MainWindow(QMainWindow):
         ready, params = self._preparation
         worker.deleteLater()
         self.convert_tab.setEnabled(True)
-        self.convert_tab.convert_btn.setEnabled(True)
+        self.convert_tab.convert_btn.setEnabled(self.convert_tab._source is not None)
         self.gear.setEnabled(True)
         self._busy(False, "Ready")
         if self._closing:

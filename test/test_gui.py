@@ -96,9 +96,9 @@ def test_pronunciations_follow_only_the_selected_book(window, book, tmp_path, mo
 class TestLayout:
     def test_review_follows_source_and_compare_follows_filters(self, window, book):
         tab = window.convert_tab
-        assert tab.review_btn.isHidden()
+        assert tab.picker.book.isHidden()
         select_file(tab, book)
-        assert not tab.review_btn.isHidden()
+        assert not tab.picker.book.isHidden()
         tab.voice_picker.filters_btn.setChecked(True)
         assert not tab.compare_btn.isHidden()
         tab.voice_picker.filters_btn.setChecked(False)
@@ -112,7 +112,7 @@ class TestLayout:
 
     def test_the_input_field_is_read_only(self, window):
         """It describes the source rather than being typed into."""
-        assert window.convert_tab.input_edit.isReadOnly()
+        assert window.convert_tab.picker.title.isReadOnly()
 
     def test_create_is_fully_visible_with_activity_collapsed(self, window):
         window.show()
@@ -202,41 +202,72 @@ def test_conversion_waits_for_extraction_warning_confirmation(app, book, monkeyp
 
 
 class TestSourceType:
-    def test_file_pickers_are_identical_plain_buttons(self, window):
-        from PySide6.QtWidgets import QPushButton
+    def test_browse_becomes_book_and_change_restores_drop_zone(self, window, monkeypatch, book):
+        from PySide6.QtWidgets import QFileDialog
 
         tab = window.convert_tab
-        assert tab.source_type.currentText() == "File"
-        assert type(tab.source_btn) is type(tab.output_browse) is QPushButton
-        assert tab.source_btn.text() == tab.output_browse.text() == "Browse…"
-        assert tab.source_btn.menu() is tab.output_browse.menu() is None
-        assert tab.source_btn.sizeHint() == tab.output_browse.sizeHint()
+        picker = tab.picker
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(book), ""))
+        assert picker.tabs["file"].isChecked() and not tab.convert_btn.isEnabled()
+        picker.drop.click()
+        assert picker.drop.isHidden() and not picker.book.isHidden()
+        assert picker.title.text() == book.stem and tab.convert_btn.isEnabled()
+        picker.change.click()
+        assert not picker.drop.isHidden() and picker.book.isHidden()
+        assert not tab.convert_btn.isEnabled() and not tab.output_edit.text()
 
-    @pytest.mark.parametrize("kind, label, picker", [
-        ("File", "Browse…", "_pick_input"),
-        ("Project Gutenberg", "Search…", "_pick_gutenberg"),
-        ("Deep Research", "Research…", "_pick_research"),
-    ])
-    def test_selection_only_opens_dialog_on_click(self, window, monkeypatch, kind, label, picker):
+    def test_gutenberg_search_uses_inline_query(self, window, monkeypatch):
+        picker = window.convert_tab.picker
+        searches = []
+        monkeypatch.setattr(GutenbergDialog, "_search", lambda dlg: searches.append(dlg.title_edit.text()))
+        monkeypatch.setattr(GutenbergDialog, "exec", lambda dlg: dlg.Rejected)
+        picker.tabs["gutenberg"].click()
+        assert picker.drop.isHidden() and not picker.catalogue.isHidden() and not searches
+        picker.query.setText("Conan Doyle")
+        picker.query.returnPressed.emit()
+        assert searches == ["Conan Doyle"]
+
+    def test_research_passes_topic_and_depth_for_confirmation(self, window, monkeypatch):
+        picker = window.convert_tab.picker
+        requests = []
+
+        def cancel(dialog):
+            requests.append((dialog.topic_edit.toPlainText(), dialog.agent_combo.currentData()))
+            return dialog.Rejected
+
+        monkeypatch.setattr(ResearchDialog, "exec", cancel)
+        picker.tabs["research"].click()
+        assert not picker.research.isHidden() and not requests
+        picker.topic.setPlainText("Whale communication")
+        picker.depth.setCurrentIndex(picker.depth.findData("max"))
+        picker.start.click()
+        assert requests == [("Whale communication", "max")]
+
+    def test_cancel_change_preserves_review_and_speed_updates_estimate(self, window, book, monkeypatch):
+        from PySide6.QtWidgets import QMessageBox
+        from echo_app.narration import PreparedChapter, PreparedDocument
+
         tab = window.convert_tab
-        clicks = []
-        monkeypatch.setattr(tab, picker, lambda: clicks.append(kind))
-        tab.source_type.setCurrentText(kind)
-        assert not clicks and tab.source_btn.text() == label
-        tab.source_btn.click()
-        assert clicks == [kind]
+        select_file(tab, book)
+        prepared = PreparedDocument(str(book), [PreparedChapter("One", "word " * 600)], title="Edited")
+        tab.remember_review(prepared, {})
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.No)
+        tab.picker.tabs["research"].click()
+        assert tab.picker.tabs["file"].isChecked() and tab.matches_review({})
+        assert tab.picker.title.text() == "Edited"
+        tab.speed.set_value(2)
+        assert "1 chapter · 600 words · ~2 min" in tab.picker.info.text()
 
     def test_changing_type_clears_previous_input_and_file_selection_resets_type(self, window, book):
         tab = window.convert_tab
         select_file(tab, book)
-        tab.source_type.setCurrentText("Project Gutenberg")
-        assert not tab.input_edit.text() and not tab.output_edit.text()
-        assert tab.review_btn.isHidden()
+        tab.picker.tabs["gutenberg"].click()
+        assert not tab.picker.title.text() and not tab.output_edit.text()
+        assert tab.picker.book.isHidden()
         with pytest.raises(ValueError, match="choose a source"):
             tab.gather()
         select_file(tab, book)
-        assert tab.source_type.currentText() == "File"
-        assert tab.source_btn.text() == "Browse…"
+        assert tab.picker.tabs["file"].isChecked()
 
 
 class TestSourceSelection:

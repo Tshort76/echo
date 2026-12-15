@@ -379,11 +379,31 @@ def _stylesheet(p: Palette) -> str:
         color: {p.muted};
         font-weight: 700;
     }}
-    QFrame#voicebox {{
-        border: 1px solid {p.border_strong};
-        border-radius: 10px;
+    QFrame#card .QWidget, QFrame#card .QFrame, QFrame#card SourcePicker,
+    QFrame#card VoicePicker, QFrame#card SpeedControl, QFrame#card QSlider {{
         background: transparent;
     }}
+    QLabel#dropPrompt {{ font-weight: 600; }}
+    QLabel#dropFormats {{ color: {p.muted}; font-size: 13px; }}
+    QPushButton#sourceTab:checked {{
+        background: {p.accent}; color: {p.on_accent}; border-color: {p.accent};
+    }}
+    QPushButton#dropZone {{
+        background: {p.surface_alt}; border: 1px dashed {p.accent}; border-radius: 9px;
+    }}
+    QPushButton#dropZone:hover, QPushButton#dropZone:focus {{
+        background: {p.accent_soft}; border-style: solid;
+    }}
+    QLineEdit#bookTitle {{
+        background: transparent; border: none; padding: 0; font-weight: 700;
+    }}
+    QLabel#bookCover {{
+        background: {p.accent_soft}; color: {p.text}; border-radius: 6px; font-weight: 700;
+    }}
+    QPushButton#reviewLink {{
+        color: {p.accent}; background: transparent; border: none; padding: 3px 0;
+    }}
+    QPushButton#reviewLink:hover, QPushButton#reviewLink:focus {{ text-decoration: underline; }}
     QFrame#statusbar {{
         background: {p.surface};
         border: 1px solid {p.border};

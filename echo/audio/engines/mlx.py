@@ -132,7 +132,7 @@ class MlxEngine(BaseEngine):
 
     def __init__(self, model_id: str = None, voice: str = None, lang_code: str = None):
         self.model_id = model_id or os.environ.get("MLX_TTS_MODEL", KOKORO_MODEL)
-        self._voice = voice or os.environ.get("MLX_TTS_VOICE", "bf_emma")
+        self._voice = voice or os.environ.get("MLX_TTS_VOICE", "af_heart")
         self.lang_code = lang_code if lang_code is not None else os.environ.get("MLX_LANG_CODE", "")
         self._model = None
 

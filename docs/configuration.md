@@ -89,7 +89,7 @@ flowchart LR
 |---|---|---|
 | `GEMINI_API_KEY`, or `GOOGLE_API_KEY` | none | Gemini normalizer and Deep Research |
 | `MLX_TTS_MODEL` | `prince-canuma/Kokoro-82M` | `mlx` |
-| `MLX_TTS_VOICE`, `MLX_LANG_CODE` | `bf_emma`, inferred from the voice | `kokoro`, `mlx` |
+| `MLX_TTS_VOICE`, `MLX_LANG_CODE` | `af_heart`, inferred from the voice | `kokoro`, `mlx` |
 | `QWEN_TTS_MODEL` | `mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit` | `qwen`; CustomVoice checkpoint or local path |
 | `QWEN_TTS_VOICE`, `QWEN_LANG_CODE` | `Ryan`, `English` | `qwen` |
 

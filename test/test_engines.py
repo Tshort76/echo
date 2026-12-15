@@ -168,6 +168,10 @@ class TestMlxEngine:
 
 
 class TestLocalModelChoices:
+    def test_kokoro_default_voice(self, monkeypatch):
+        monkeypatch.delenv("MLX_TTS_VOICE", raising=False)
+        assert KokoroEngine().default_voice() == "af_heart"
+
     def test_choices_do_not_follow_the_legacy_model_override(self, monkeypatch):
         monkeypatch.setenv("MLX_TTS_MODEL", "mlx-community/chatterbox-turbo-4bit")
         monkeypatch.setenv("MLX_TTS_VOICE", "bf_alice")

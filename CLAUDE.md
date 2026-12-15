@@ -28,16 +28,9 @@ pip install -r requirements.txt
 # ffmpeg comes from the imageio-ffmpeg wheel; no brew install needed
 ```
 
-**Two virtualenvs already exist in this checkout, and which one you use matters:**
-
-| | Python | State |
-| --- | --- | --- |
-| `.venv` | 3.14.0 | day-to-day. Has every extra **except a working Kokoro** — `misaki` is installed but `import misaki.en` raises `ModuleNotFoundError: spacy`, so `--engine mlx` reports itself unavailable (correctly, with the right message). |
-| `.venv-build` | 3.13.7 | packaging, and the only place **Kokoro actually runs**. Use it for anything touching mlx. |
-
-So `pytest` in `.venv` exercises 3.14 with mlx unavailable; run it in `.venv-build`
-too when changing the mlx engine. Neither is the *lite* tier — to test that, make a
-throwaway venv with `requirements.txt` + `pytest` (about a minute; see BACKLOG §1).
+Use Python 3.13 in `.venv` for day-to-day work, tests and local Kokoro synthesis.
+Reserve `.venv-build` for packaging. To test the lite tier, make a throwaway
+venv with `requirements.txt` and `pytest`.
 
 **The core install is deliberately model-free** — ~100 MB, no ML runtime, no weights,
 no local LLM; every voice is an API call. Tiers, with measured `site-packages` sizes:
@@ -116,7 +109,7 @@ python packaging/build_app.py                             # -> dist/Echo.app | d
 part of the repo (`.gitignore` names it explicitly). It anchors every path on
 `${0:A:h}`, the script's own directory with symlinks resolved, rather than on the
 caller's cwd, and `cd`s into the repo before launching because `constants.py` reads
-`.env` from the current directory. It runs `.venv-build/bin/python` directly instead of
+`.env` from the current directory. It runs `.venv/bin/python` directly instead of
 `source`-ing the activate script — equivalent for a single command, less to break.
 Recreate it from this description if it goes missing; don't add it to the repo
 without asking. The owner's `.zshrc` defines an `echo` function: with no arguments

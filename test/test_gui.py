@@ -213,6 +213,7 @@ class TestEngineDropdown:
         import gui.app as gui_app
         from gui.voices import EngineChoice
 
+        monkeypatch.delenv("MLX_TTS_VOICE", raising=False)
         monkeypatch.setattr(gui_app.ec, "DEFAULT_ENGINE", "kokoro")
         monkeypatch.setattr(gui_app.gv, "engine_choices", lambda: [
             EngineChoice("edge", "Edge", True, "", ".mp3"),
@@ -220,7 +221,7 @@ class TestEngineDropdown:
         ])
         window = MainWindow()
         assert window.convert_tab.current_engine() == "kokoro"
-        assert window.convert_tab.voice_picker.current_voice() == "bf_emma"
+        assert window.convert_tab.voice_picker.current_voice() == "af_heart"
         window.close()
         window.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)

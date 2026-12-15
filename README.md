@@ -128,7 +128,7 @@ GEMINI_API_KEY="..."            # for --research and --normalize gemini
 
 # Local synthesis (Apple Silicon)
 MLX_TTS_MODEL="prince-canuma/Kokoro-82M"
-MLX_TTS_VOICE="bf_emma"
+MLX_TTS_VOICE="af_heart"
 MLX_LANG_CODE=""                # blank infers the language from the voice name
 
 
@@ -156,14 +156,14 @@ failed run resumes. It is also the only engine that reports word timings, so
 
 ### `kokoro` and `qwen` — local narration on Apple Silicon
 
-Kokoro is the default, using Emma (`bf_emma`). Qwen uses the tested 0.6B
+Kokoro is the default, using Heart (`af_heart`). Qwen uses the tested 0.6B
 CustomVoice 8-bit checkpoint and defaults to Ryan. Both run offline after the
 first model download, with no narration charges. Choose either in the GUI's
 Engine menu or with `--engine`:
 
 ```bash
 pip install -r requirements-local-llm.txt  # Python 3.13
-python create_audio.py book.epub                     # Kokoro / Emma
+python create_audio.py book.epub                     # Kokoro / Heart
 python create_audio.py book.epub -e qwen              # Qwen / Ryan
 python create_audio.py book.epub -e qwen -v Aiden
 python create_audio.py --list-voices -e qwen
